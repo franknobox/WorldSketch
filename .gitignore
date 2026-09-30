@@ -1,0 +1,8 @@
+# Browser automation snapshots and generated validation exports.
+/.playwright-cli/
+/output/playwright/
+
+# Local editor and operating system files.
+.DS_Store
+Thumbs.db
+*.log

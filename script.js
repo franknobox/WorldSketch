@@ -1,0 +1,911 @@
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("map-canvas");
+  const ctx = canvas.getContext("2d");
+  const MAX_TERRAIN_AXIS = 4096;
+  const MAX_HISTORY = 16;
+  const STORAGE_KEY = "topdown-map-editor-v1";
+  const $ = (id) => document.getElementById(id);
+  const Shapes = window.MapShapes;
+  const featureDefaults = {building:{color:"#e4e3dc"},road:{color:"#e5dec9",width:8},water:{color:"#9ebfc9",width:16},freehand:{color:"#b65d51",width:3},land:{color:"#cbd2be"}};
+
+  const ui = {
+    name: $("map-name"), width: $("map-width"), height: $("map-height"),
+    min: $("elevation-min"), max: $("elevation-max"), contour: $("contour-step"), grid: $("grid-step"),
+    brushMode: $("brush-mode"), brushRadius: $("brush-radius"), brushStrength: $("brush-strength"), targetElevation: $("target-elevation"),
+    drawName: $("draw-name"), drawColor: $("draw-color"), drawDescription: $("draw-description"), routeStyle: $("route-style"), poiTier: $("poi-tier"),
+    selectedName: $("selected-name"), selectedColor: $("selected-color"), selectedDescription: $("selected-description"), selectedStyle: $("selected-style"), selectedTier: $("selected-tier")
+  };
+
+  const toolInfo = {
+    select: ["选择工具", "Shift 多选，空白处框选；拖动顶点，Alt 点击线段插点，Delete 删除。"],
+    pan: ["平移视图", "按住左键拖动画布，也可以随时按住空格临时平移。"],
+    elevation: ["海拔笔刷", "按住左键绘制海拔，右侧可切换抬高、降低、铺平和平滑。"],
+    region: ["区域工具", "逐点单击绘制区域边界，Enter 或双击闭合。"],
+    route: ["动线工具", "逐点单击绘制玩法动线，Enter 或双击完成。"],
+    poi: ["POI 工具", "单击地图放置 POI，名称、等级和说明在右侧设置。"],
+    label: ["文字工具", "单击地图放置文字标注。"],
+    building: ["建筑轮廓", "拖动绘制，单击放置默认尺寸；Shift 等宽高。悬停建筑按钮可选择形状。"],
+    road: ["道路工具", "逐点绘制道路，Enter 完成；宽度使用实际米制，可选择平滑曲线。"],
+    water: ["水体工具", "河流沿线绘制，湖泊闭合绘制；Enter 完成，Esc 取消。"],
+    freehand: ["自由画笔", "按住左键手绘标记，松开完成一笔；可选择颜色、线宽与透明度。"],
+    land: ["陆地轮廓", "逐点绘制岸线，Enter 闭合；轮廓外为海洋，可绘制多个岛屿。"],
+    erase: ["擦除工具", "点击区域、动线、POI 或文字即可删除。"]
+  };
+
+  const mapTheme = {
+    workspace: "#ECEDEA",
+    paper: "#D9D6C2",
+    text: "#252522",
+    secondaryText: "#6F706B",
+    quietText: "#8D8E88",
+    accent: "#657C87",
+    selection: "#526A75",
+    warm: "#F3EFE7",
+    white: "#FAFAF8",
+    danger: "#C65E55",
+    routeMain: "#8C7865",
+    routeBranch: "#657C87",
+    ocean: "#aac5ce", land: "#cbd2be", shore: "#6f8f8f", building: "#e4e3dc", buildingEdge: "#929993", roadEdge: "#9b9e8a", waterEdge: "#6e929d"
+  };
+
+  let state = freshState();
+  let view = { zoom: 1, panX: 0, panY: 0 };
+  let activeTool = "select";
+  let selectedId = null;
+  let selectedIds = new Set();
+  let selectedVertex = null;
+  let referenceImage = null;
+  let referenceSource = null;
+  let calibration = null;
+  let revision = 0, pendingSave = false, saveTimer = null, databasePromise = null;
+  let hoverWorld = null;
+  let draft = [];
+  let pointer = { down: false, panning: false, painting: false, dragging: false, lastScreen: null, lastWorld: null, changed: false };
+  let spaceHeld = false;
+  let history = [];
+  let historyIndex = -1;
+  let rafPending = false;
+  const terrainRaster = document.createElement("canvas");
+  const terrainRasterCtx = terrainRaster.getContext("2d", { alpha: false });
+  let terrainRasterDirty = true;
+  let terrainDirtyBounds = null;
+  let contourCache = [];
+  let contoursDirty = true;
+
+  function terrainSpec(settings) {
+    const cellSize = Math.max(1, Math.ceil(Math.max(settings.width, settings.height) / MAX_TERRAIN_AXIS));
+    return {
+      cellSize,
+      width: Math.max(2, Math.ceil(settings.width / cellSize)),
+      height: Math.max(2, Math.ceil(settings.height / cellSize))
+    };
+  }
+
+  function freshState() {
+    const settings = { name: "未命名大世界地图", width: 2000, height: 2000, minElevation: -100, maxElevation: 500, contourStep: 50, gridStep: 100, landMode:"full", mapAppearance:true };
+    const spec = terrainSpec(settings);
+    return {
+      version: 2,
+      settings,
+      resolutionX: spec.width,
+      resolutionY: spec.height,
+      cellSize: spec.cellSize,
+      heights: new Float32Array(spec.width * spec.height),
+      objects: [], nextId: 1, hasTerrain: false, reference: null, layers: {}, snap: false
+    };
+  }
+
+  function serializable() {
+    const quantized = new Int16Array(state.heights.length);
+    for (let i = 0; i < state.heights.length; i++) quantized[i] = clamp(Math.round(state.heights[i] * 10), -32768, 32767);
+    return { version: 3, settings: { ...state.settings }, resolutionX: state.resolutionX, resolutionY: state.resolutionY, cellSize: state.cellSize, heightEncoding: "int16-decimeter-base64", heightData: bytesToBase64(new Uint8Array(quantized.buffer)), objects: state.objects, nextId: state.nextId, hasTerrain: state.hasTerrain, reference: state.reference, layers: state.layers, snap: state.snap };
+  }
+
+  function restore(data) {
+    if (!data || !data.settings) throw new Error("工程文件格式无效");
+    const next = freshState();
+    next.settings = { ...next.settings, ...data.settings };
+    if (![next.settings.width, next.settings.height].every(v => Number.isFinite(v) && v >= 200 && v <= 10000)) throw new Error("地图尺寸应在 200—10000 m 之间");
+    if (![next.settings.minElevation,next.settings.maxElevation,next.settings.contourStep,next.settings.gridStep].every(Number.isFinite) || next.settings.minElevation < -1000 || next.settings.minElevation > 0 || next.settings.maxElevation < 1 || next.settings.maxElevation > 3000 || next.settings.contourStep < 5 || next.settings.gridStep < 10) throw new Error("工程的海拔或网格设置无效");
+    const spec = terrainSpec(next.settings);
+    next.resolutionX = spec.width; next.resolutionY = spec.height; next.cellSize = spec.cellSize;
+    let source, oldWidth, oldHeight;
+    if (data.heightEncoding === "int16-decimeter-base64" && typeof data.heightData === "string") {
+      const bytes = base64ToBytes(data.heightData);
+      const values = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+      source = new Float32Array(values.length);
+      for (let i = 0; i < values.length; i++) source[i] = values[i] / 10;
+      oldWidth = Number(data.resolutionX) || spec.width; oldHeight = Number(data.resolutionY) || spec.height;
+    } else if (Array.isArray(data.heights)) {
+      source = data.heights;
+      oldWidth = Number(data.resolutionX || data.resolution) || 72;
+      oldHeight = Number(data.resolutionY || data.resolution) || oldWidth;
+    } else throw new Error("工程文件缺少地形高度数据");
+    if (!Number.isInteger(oldWidth) || !Number.isInteger(oldHeight) || oldWidth < 2 || oldHeight < 2 || source.length !== oldWidth * oldHeight) throw new Error("地形数据尺寸不匹配");
+    next.heights = resampleHeights(source, oldWidth, oldHeight, spec.width, spec.height);
+    next.objects = Array.isArray(data.objects) ? data.objects : [];
+    const ids = new Set();
+    for (const o of next.objects) {
+      if (!Number.isSafeInteger(o.id) || ids.has(o.id) || !Shapes.TYPES.includes(o.type) || !Array.isArray(o.points) || o.points.length < (Shapes.isClosed(o) ? 3 : ["route","road","water","freehand"].includes(o.type) ? 2 : 1) || o.points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) throw new Error("工程对象数据无效");
+      if(o.width!==undefined && (!Number.isFinite(o.width)||o.width<=0))throw new Error("线宽数据无效");
+      if(o.angle!==undefined&&!Number.isFinite(o.angle))throw new Error("建筑旋转数据无效");
+      if(o.opacity!==undefined&&(!Number.isFinite(o.opacity)||o.opacity<0||o.opacity>1))throw new Error("标记透明度无效");
+      ids.add(o.id); o.locked = Boolean(o.locked);
+    }
+    next.nextId = Math.max(1, ...next.objects.map(o => o.id + 1));
+    next.reference = data.reference || null;
+    if (next.reference && (!/^data:image\/(png|jpeg|webp);base64,/.test(next.reference.src) || ![next.reference.x,next.reference.y,next.reference.width,next.reference.height,next.reference.opacity].every(Number.isFinite) || next.reference.width <= 0 || next.reference.height <= 0)) throw new Error("参考底图数据无效");
+    next.layers = data.layers || {}; next.snap = Boolean(data.snap);
+    next.hasTerrain = Boolean(data.hasTerrain || next.heights.some(v => Math.abs(v) > .1));
+    state = next;
+    invalidateTerrain(true);
+    selectedId = null;
+    selectedIds.clear(); selectedVertex = null; calibration = null;
+    draft = [];
+    syncAllUI();
+    resetView();
+  }
+
+  function resampleHeights(source, oldWidth, oldHeight, newWidth, newHeight) {
+    if (oldWidth === newWidth && oldHeight === newHeight && source.length === newWidth * newHeight) return Float32Array.from(source);
+    const output = new Float32Array(newWidth * newHeight);
+    for (let y = 0; y < newHeight; y++) for (let x = 0; x < newWidth; x++) {
+      const ox = Math.min(oldWidth - 1, Math.round(x / Math.max(1, newWidth - 1) * (oldWidth - 1)));
+      const oy = Math.min(oldHeight - 1, Math.round(y / Math.max(1, newHeight - 1) * (oldHeight - 1)));
+      output[y * newWidth + x] = Number(source[oy * oldWidth + ox]) || 0;
+    }
+    return output;
+  }
+
+  function bytesToBase64(bytes) { let binary = ""; const chunk = 0x8000; for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode(...bytes.subarray(i, i + chunk)); return btoa(binary); }
+  function base64ToBytes(text) { const binary = atob(text), bytes = new Uint8Array(binary.length); for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i); return bytes; }
+  function snapshot() { return { ...state, settings: { ...state.settings }, heights: state.heights, objects: structuredClone(state.objects), reference: state.reference ? {...state.reference} : null, layers: {...state.layers} }; }
+  function restoreSnapshot(snap) { state = { ...snap, settings: {...snap.settings}, objects: structuredClone(snap.objects), reference: snap.reference ? {...snap.reference} : null, layers: {...snap.layers} }; selectedId = null; selectedIds.clear(); selectedVertex = null; calibration = null; draft = []; invalidateTerrain(true); syncAllUI(); }
+  function commitHistory() {
+    const snap = snapshot();
+    history = history.slice(0, historyIndex + 1);
+    history.push(snap);
+    if (history.length > MAX_HISTORY) history.shift();
+    historyIndex = history.length - 1;
+    updateHistoryButtons();
+    queueSave();
+  }
+  function undo() { if (historyIndex <= 0) return; historyIndex--; restoreSnapshot(history[historyIndex]); updateHistoryButtons(); queueSave(); }
+  function redo() { if (historyIndex >= history.length - 1) return; historyIndex++; restoreSnapshot(history[historyIndex]); updateHistoryButtons(); queueSave(); }
+  function updateHistoryButtons() { $("undo-btn").disabled = historyIndex <= 0; $("redo-btn").disabled = historyIndex >= history.length - 1; }
+
+  function saveStatus(message, error = false) { $("save-status").textContent = message; $("save-status").dataset.error = String(error); }
+  function database() {
+    if (!databasePromise) databasePromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open("topdown-map-editor", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("projects");
+      request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+    });
+    return databasePromise;
+  }
+  function queueSave() {
+    revision++; pendingSave = true; saveStatus("更改待保存…"); clearTimeout(saveTimer);
+    saveTimer = setTimeout(persistDraft, 600);
+  }
+  async function persistDraft() {
+    const version = revision, saved = snapshot();
+    try {
+      const db = await database();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("projects", "readwrite");
+        tx.objectStore("projects").put(saved, "current");
+        tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+      });
+      if (version === revision) { pendingSave = false; saveStatus("本地已保存"); }
+    } catch (_) { saveStatus("自动保存失败 · 请下载工程", true); }
+  }
+  function visibleObject(o) { return o.type==="land" ? state.settings.landMode==="outline" : layerEnabled({region:"regions",route:"routes",poi:"pois",label:"labels",building:"buildings",road:"roads",water:"water",freehand:"freehand"}[o.type]); }
+  function selection() { return state.objects.filter(o => selectedIds.has(o.id)); }
+  function editableSelection() { return selection().filter(o => !o.locked && visibleObject(o)); }
+  function groupMembers(o) { return state.objects.filter(p => p.id === o.id || (o.groupId && p.groupId === o.groupId)).filter(visibleObject); }
+  function setSelection(ids) { selectedIds = new Set(ids); selectedId = ids[ids.length-1] ?? null; selectedVertex = null; }
+  function snapPoint(p) { const n = state.settings.gridStep; return state.snap ? {x:clamp(Math.round(p.x/n)*n,0,state.settings.width),y:clamp(Math.round(p.y/n)*n,0,state.settings.height)} : {...p}; }
+  function selectionCenter(items = selection()) { return centroid(items.flatMap(o => o.points)); }
+  function translateObjects(items, dx, dy, constrain = true) {
+    const points = items.flatMap(o => o.points); if (!points.length) return;
+    if (constrain) {
+      const xs = points.map(p => p.x), ys = points.map(p => p.y);
+      const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+      // Objects preserved outside a resized boundary can still be moved back into the map.
+      dx = clamp(dx, -Math.max(0,minX), Math.max(state.settings.width,maxX)-maxX);
+      dy = clamp(dy, -Math.max(0,minY), Math.max(state.settings.height,maxY)-maxY);
+    }
+    points.forEach(p => {p.x += dx; p.y += dy;});
+  }
+  function duplicateSelection() {
+    const originals = selection(); if (!originals.length) return;
+    const groups = new Map(), copies = structuredClone(originals);
+    copies.forEach(o => {o.id = state.nextId++; o.name += " 副本"; o.locked = false; if (o.groupId) {if (!groups.has(o.groupId)) groups.set(o.groupId, crypto.randomUUID()); o.groupId = groups.get(o.groupId);}});
+    translateObjects(copies, 20, 20); state.objects.push(...copies); setSelection(copies.map(o=>o.id)); changedObjects();
+  }
+  function changedObjects() { commitHistory(); updateSelectionUI(); updateObjectList(); scheduleRender(); }
+  function vertexHit(world) {
+    const o = selection().length === 1 ? editableSelection()[0] : null;
+    if (!o || !Shapes.canEditVertices(o)) return null;
+    const i = o.points.findIndex(p => distance(p,world) < 9 / transformFor().scale);
+    return i < 0 ? null : {id:o.id,index:i};
+  }
+  function insertVertex(world) {
+    const o = selection().length === 1 ? editableSelection()[0] : null;
+    if (!o || !Shapes.canEditVertices(o)) return false;
+    const count = Shapes.isClosed(o) ? o.points.length : o.points.length-1;
+    for (let i=0;i<count;i++) {
+      const sampled=Shapes.path(o),steps=o.smooth&&["road","water"].includes(o.type)&&o.points.length>=3?12:1;
+      const section=sampled.slice(i*steps,i*steps+steps+1);if(Shapes.isClosed(o)&&i===count-1&&!o.smooth)section.push(o.points[0]);
+      if (!section.some((p,j)=>j>0&&distanceToSegment(world,section[j-1],p)<12/transformFor().scale)) continue;
+      o.points.splice(i+1,0,snapPoint(world)); selectedVertex={id:o.id,index:i+1}; changedObjects(); return true;
+    }
+    return false;
+  }
+  function resizeMap() {
+    const width = clamp(Number(ui.width.value)||2000,200,10000), height = clamp(Number(ui.height.value)||2000,200,10000);
+    const old = state.settings, scale = $("resize-mode").value === "scale";
+    if (width === old.width && height === old.height) return;
+    if (!scale && (width < old.width || height < old.height) && !confirm("缩小边界会裁去范围外的地形；对象坐标保留，操作可以撤销。继续？")) {syncSettingsUI(); return;}
+    const spec = terrainSpec({width,height});
+    if (scale) {
+      state.heights = resampleHeights(state.heights,state.resolutionX,state.resolutionY,spec.width,spec.height);
+      state.objects.forEach(o => {o.points.forEach(p => {p.x *= width/old.width;p.y *= height/old.height;});if(o.width)o.width*=Math.sqrt(width/old.width*height/old.height);});
+      if (state.reference) {const r=state.reference;r.x*=width/old.width;r.y*=height/old.height;r.width*=width/old.width;r.height*=height/old.height;}
+    } else {
+      const heights = new Float32Array(spec.width*spec.height);
+      for (let y=0;y<spec.height;y++) for(let x=0;x<spec.width;x++) {
+        const wx=(x+.5)*width/spec.width, wy=(y+.5)*height/spec.height;
+        if(wx<old.width && wy<old.height) {
+          const ox=Math.min(state.resolutionX-1,Math.floor(wx/old.width*state.resolutionX));
+          const oy=Math.min(state.resolutionY-1,Math.floor(wy/old.height*state.resolutionY));
+          heights[y*spec.width+x]=state.heights[oy*state.resolutionX+ox];
+        }
+      }
+      state.heights=heights;
+    }
+    state.settings={...old,width,height};state.resolutionX=spec.width;state.resolutionY=spec.height;state.cellSize=spec.cellSize;
+    selectedVertex=null;draft=[];invalidateTerrain(true);syncAllUI();resetView();commitHistory();
+  }
+  function syncReferenceUI() {
+    const r=state.reference; $("reference-settings").classList.toggle("hidden",!r);
+    if (!r) {referenceSource=null;referenceImage=null;return;}
+    $("reference-name").textContent=r.name;$("reference-visible").checked=r.visible;$("reference-locked").checked=r.locked;
+    $("reference-opacity").value=r.opacity;$("reference-opacity-out").textContent=`${Math.round(r.opacity*100)}%`;
+    $("reference-x").value=Math.round(r.x*100)/100;$("reference-y").value=Math.round(r.y*100)/100;$("reference-width").value=Math.round(r.width*100)/100;
+    ["reference-x","reference-y","reference-width"].forEach(id=>$(id).disabled=r.locked);
+    if (referenceSource !== r.src) {referenceSource=r.src;referenceImage=null;const img=new Image();img.onload=()=>{if(referenceSource===r.src){referenceImage=img;scheduleRender();}};img.onerror=()=>saveStatus("底图无法读取，请重新导入",true);img.src=r.src;}
+  }
+  function drawReference(target,full) {const r=state.reference;if(!r?.visible || !referenceImage || (full && !$("export-reference").checked))return;target.save();target.globalAlpha=r.opacity;target.drawImage(referenceImage,r.x,r.y,r.width,r.height);target.restore();}
+  function calibrationClick(world) {
+    const r=state.reference;
+    if(!r || world.x<r.x || world.x>r.x+r.width || world.y<r.y || world.y>r.y+r.height) return;
+    calibration.push(world);
+    if(calibration.length===2){const [a,b]=calibration,actual=Number($("calibration-distance").value),length=distance(a,b);
+      if(length<.01 || !Number.isFinite(actual) || actual<=0){calibration=[];saveStatus("请选择不同的两点，并输入有效距离",true);return;}
+      const ratio=actual/length;r.x=a.x-(a.x-r.x)*ratio;r.y=a.y-(a.y-r.y)*ratio;r.width*=ratio;r.height*=ratio;
+      calibration=null;syncReferenceUI();commitHistory();updateDraftReadout();
+    }else $("draft-readout").textContent="标定：请选择第二点 · Esc 取消";
+    scheduleRender();
+  }
+
+  function resizeCanvasBacking() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const width = Math.max(640, Math.round(rect.width * dpr));
+    const height = Math.max(480, Math.round(rect.height * dpr));
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; scheduleRender(); }
+  }
+
+  function transformFor(width = canvas.width, height = canvas.height, full = false) {
+    const pad = full ? Math.min(width,height) * .055 : Math.max(55, width * .055);
+    const base = Math.min((width - pad * 2) / state.settings.width, (height - pad * 2) / state.settings.height);
+    const zoom = full ? 1 : view.zoom;
+    const scale = base * zoom;
+    return { scale, ox: (width - state.settings.width * scale) / 2 + (full ? 0 : view.panX), oy: (height - state.settings.height * scale) / 2 + (full ? 0 : view.panY), pad };
+  }
+
+  function canvasPoint(event) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: (event.clientX - rect.left) * canvas.width / rect.width, y: (event.clientY - rect.top) * canvas.height / rect.height };
+  }
+  function screenToWorld(point) {
+    const t = transformFor();
+    return { x: (point.x - t.ox) / t.scale, y: (point.y - t.oy) / t.scale };
+  }
+  function worldToScreen(point, t = transformFor()) { return { x: t.ox + point.x * t.scale, y: t.oy + point.y * t.scale }; }
+  function insideWorld(p) { return p.x >= 0 && p.y >= 0 && p.x <= state.settings.width && p.y <= state.settings.height; }
+  function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
+
+  function elevationAt(x, y) {
+    const rw = state.resolutionX, rh = state.resolutionY;
+    const gx = clamp(x / state.settings.width * (rw - 1), 0, rw - 1);
+    const gy = clamp(y / state.settings.height * (rh - 1), 0, rh - 1);
+    const x0 = Math.floor(gx), y0 = Math.floor(gy), x1 = Math.min(rw - 1, x0 + 1), y1 = Math.min(rh - 1, y0 + 1);
+    const fx = gx - x0, fy = gy - y0;
+    const a = state.heights[y0 * rw + x0], b = state.heights[y0 * rw + x1], c = state.heights[y1 * rw + x0], d = state.heights[y1 * rw + x1];
+    return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+  }
+
+  const elevationStops = [
+    [0, [200, 214, 217]],
+    [.20, [205, 212, 200]],
+    [.43, [217, 214, 194]],
+    [.68, [199, 183, 149]],
+    [.84, [169, 144, 115]],
+    [1, [230, 229, 223]]
+  ];
+  function elevationColor(value, shade = 0) {
+    const range = Math.max(1, state.settings.maxElevation - state.settings.minElevation);
+    const n = clamp((value - state.settings.minElevation) / range, 0, 1);
+    let a = elevationStops[0], b = elevationStops[elevationStops.length - 1];
+    for (let i = 1; i < elevationStops.length; i++) if (n <= elevationStops[i][0]) { a = elevationStops[i - 1]; b = elevationStops[i]; break; }
+    const f = (n - a[0]) / Math.max(.0001, b[0] - a[0]);
+    const rgb = a[1].map((v, i) => clamp(Math.round(v + (b[1][i] - v) * f + shade), 0, 255));
+    return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+  }
+
+  function elevationRGB(value, shade = 0) {
+    const range = Math.max(1, state.settings.maxElevation - state.settings.minElevation);
+    const n = clamp((value - state.settings.minElevation) / range, 0, 1);
+    let a = elevationStops[0], b = elevationStops[elevationStops.length - 1];
+    for (let i = 1; i < elevationStops.length; i++) if (n <= elevationStops[i][0]) { a = elevationStops[i - 1]; b = elevationStops[i]; break; }
+    const f = (n - a[0]) / Math.max(.0001, b[0] - a[0]);
+    const r = clamp(Math.round(a[1][0] + (b[1][0] - a[1][0]) * f + shade), 0, 255), g = clamp(Math.round(a[1][1] + (b[1][1] - a[1][1]) * f + shade), 0, 255), blue = clamp(Math.round(a[1][2] + (b[1][2] - a[1][2]) * f + shade), 0, 255);
+    return (r << 16) | (g << 8) | blue;
+  }
+
+  function invalidateTerrain(full = false, bounds = null) {
+    terrainRasterDirty = true;
+    contoursDirty = true;
+    if (full || !bounds) terrainDirtyBounds = null;
+    else if (!terrainDirtyBounds) terrainDirtyBounds = { ...bounds };
+    else {
+      terrainDirtyBounds.x0 = Math.min(terrainDirtyBounds.x0, bounds.x0); terrainDirtyBounds.y0 = Math.min(terrainDirtyBounds.y0, bounds.y0);
+      terrainDirtyBounds.x1 = Math.max(terrainDirtyBounds.x1, bounds.x1); terrainDirtyBounds.y1 = Math.max(terrainDirtyBounds.y1, bounds.y1);
+    }
+  }
+
+  function layerEnabled(name) { const input = document.querySelector(`[data-layer="${name}"]`); return !input || input.checked; }
+  function scheduleRender() { if (rafPending) return; rafPending = true; requestAnimationFrame(() => { rafPending = false; render(); }); }
+  function render() { renderMap(ctx, canvas.width, canvas.height, false); }
+
+  function renderMap(target, width, height, full) {
+    const t = transformFor(width, height, full);
+    target.save();
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.clearRect(0, 0, width, height);
+    if (full) { target.fillStyle = mapTheme.workspace; target.fillRect(0, 0, width, height); }
+    target.fillStyle = mapTheme.ocean; target.fillRect(t.ox, t.oy, state.settings.width * t.scale, state.settings.height * t.scale);
+    target.save();
+    target.beginPath(); target.rect(t.ox, t.oy, state.settings.width * t.scale, state.settings.height * t.scale); target.clip();
+    target.setTransform(t.scale, 0, 0, t.scale, t.ox, t.oy);
+    target.save();
+    const islands=state.objects.filter(o=>o.type==="land");
+    if(state.settings.landMode==="outline"){
+      const mask=new Path2D();
+      islands.forEach(o=>{let pts=o.points;const area=pts.reduce((s,p,i)=>{const q=pts[(i+1)%pts.length];return s+p.x*q.y-q.x*p.y;},0);if(area<0)pts=[...pts].reverse();mask.moveTo(pts[0].x,pts[0].y);pts.slice(1).forEach(p=>mask.lineTo(p.x,p.y));mask.closePath();});
+      target.clip(mask);
+    }
+    target.fillStyle=mapTheme.land;target.fillRect(0,0,state.settings.width,state.settings.height);
+    if (layerEnabled("terrain")) {target.save();target.globalAlpha=state.settings.mapAppearance!==false ? .45 : 1;drawTerrain(target, t.scale);target.restore();}
+    if (layerEnabled("contours")) {target.save();if(state.settings.mapAppearance!==false)target.globalAlpha=.5;drawContours(target,t.scale);target.restore();}
+    if (layerEnabled("grid")) drawGrid(target, t.scale);
+    target.restore();
+    if(state.settings.landMode==="outline")islands.forEach(o=>drawObject(target,o,t.scale,full));
+    drawReference(target, full);
+    if (layerEnabled("regions")) state.objects.filter(o => o.type === "region").forEach(o => drawObject(target, o, t.scale, full));
+    if(layerEnabled("water"))state.objects.filter(o=>o.type==="water").forEach(o=>drawObject(target,o,t.scale,full));
+    if(layerEnabled("roads"))drawRoads(target,t.scale,full);
+    if(layerEnabled("buildings"))state.objects.filter(o=>o.type==="building").forEach(o=>drawObject(target,o,t.scale,full));
+    if (layerEnabled("routes")) state.objects.filter(o => o.type === "route").forEach(o => drawObject(target, o, t.scale, full));
+    if (layerEnabled("pois")) state.objects.filter(o => o.type === "poi").forEach(o => drawObject(target, o, t.scale, full));
+    if (layerEnabled("labels")) state.objects.filter(o => o.type === "label").forEach(o => drawObject(target, o, t.scale, full));
+    if(layerEnabled("freehand"))state.objects.filter(o=>o.type==="freehand").forEach(o=>drawObject(target,o,t.scale,full));
+    if (!full) drawDraftAndCursor(target, t.scale);
+    target.restore();
+    drawMapFurniture(target, width, height, t, full);
+    target.restore();
+    $("empty-tip").classList.toggle("hidden", state.hasTerrain || state.objects.length > 0 || Boolean(state.reference));
+  }
+
+  function drawTerrain(target) {
+    ensureTerrainRaster();
+    target.imageSmoothingEnabled = true;
+    target.drawImage(terrainRaster, 0, 0, state.settings.width, state.settings.height);
+  }
+
+  function ensureTerrainRaster() {
+    const rw = state.resolutionX, rh = state.resolutionY;
+    const resized = terrainRaster.width !== rw || terrainRaster.height !== rh;
+    if (resized) { terrainRaster.width = rw; terrainRaster.height = rh; terrainDirtyBounds = null; terrainRasterDirty = true; }
+    if (!terrainRasterDirty) return;
+    const b = resized || !terrainDirtyBounds ? { x0: 0, y0: 0, x1: rw - 1, y1: rh - 1 } : terrainDirtyBounds;
+    const x0 = clamp(Math.floor(b.x0), 0, rw - 1), y0 = clamp(Math.floor(b.y0), 0, rh - 1), x1 = clamp(Math.ceil(b.x1), 0, rw - 1), y1 = clamp(Math.ceil(b.y1), 0, rh - 1);
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, image = terrainRasterCtx.createImageData(w, h), pixels = image.data;
+    const hillshade = layerEnabled("hillshade");
+    let p = 0;
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const index = y * rw + x, elevation = state.heights[index];
+      let shade = 0;
+      if (hillshade) {
+        const right = state.heights[y * rw + Math.min(rw - 1, x + 1)];
+        const down = state.heights[Math.min(rh - 1, y + 1) * rw + x];
+        shade = clamp((elevation - right) * .18 + (elevation - down) * .12, -24, 24);
+      }
+      const rgb = elevationRGB(elevation, shade); pixels[p++] = (rgb >> 16) & 255; pixels[p++] = (rgb >> 8) & 255; pixels[p++] = rgb & 255; pixels[p++] = 255;
+    }
+    terrainRasterCtx.putImageData(image, x0, y0); terrainRasterDirty = false; terrainDirtyBounds = null;
+  }
+
+  function drawContours(target, scale) {
+    if (contoursDirty && !pointer.painting) rebuildContourCache();
+    target.lineCap = "round";
+    for (const contour of contourCache) {
+      const major = contour.major;
+      target.beginPath(); target.strokeStyle = major ? "rgba(90,80,65,.20)" : "rgba(90,80,65,.12)"; target.lineWidth = (major ? 1.15 : .72) / scale;
+      contour.segments.forEach(segment => { target.moveTo(segment[0], segment[1]); target.lineTo(segment[2], segment[3]); });
+      target.stroke();
+    }
+  }
+  function rebuildContourCache() {
+    const rw = state.resolutionX, rh = state.resolutionY, stride = Math.max(1, Math.ceil(Math.max(rw, rh) / 280));
+    let min = Infinity, max = -Infinity;
+    for (let i = 0; i < state.heights.length; i += stride) { const value = state.heights[i]; if (value < min) min = value; if (value > max) max = value; }
+    const step = Math.max(5, state.settings.contourStep), start = Math.ceil(min / step) * step;
+    const cw = state.settings.width / Math.max(1, rw - 1), ch = state.settings.height / Math.max(1, rh - 1), cache = [];
+    for (let level = start; level <= max; level += step) {
+      const segments = [];
+      for (let y = 0; y < rh - stride; y += stride) for (let x = 0; x < rw - stride; x += stride) {
+        const x2 = Math.min(rw - 1, x + stride), y2 = Math.min(rh - 1, y + stride);
+        const a = state.heights[y * rw + x], b = state.heights[y * rw + x2], c = state.heights[y2 * rw + x2], d = state.heights[y2 * rw + x], pts = [];
+        addContourIntersection(pts, x * cw, y * ch, x2 * cw, y * ch, a, b, level); addContourIntersection(pts, x2 * cw, y * ch, x2 * cw, y2 * ch, b, c, level); addContourIntersection(pts, x2 * cw, y2 * ch, x * cw, y2 * ch, c, d, level); addContourIntersection(pts, x * cw, y2 * ch, x * cw, y * ch, d, a, level);
+        if (pts.length === 2) segments.push([pts[0].x, pts[0].y, pts[1].x, pts[1].y]); else if (pts.length === 4) { segments.push([pts[0].x, pts[0].y, pts[1].x, pts[1].y]); segments.push([pts[2].x, pts[2].y, pts[3].x, pts[3].y]); }
+      }
+      cache.push({ major: Math.abs(Math.round(level / step)) % 5 === 0, segments });
+    }
+    contourCache = cache; contoursDirty = false;
+  }
+  function addContourIntersection(out, x1, y1, x2, y2, h1, h2, level) {
+    if ((h1 < level && h2 >= level) || (h2 < level && h1 >= level)) {
+      const f = (level - h1) / (h2 - h1); out.push({ x: x1 + (x2 - x1) * f, y: y1 + (y2 - y1) * f });
+    }
+  }
+
+  function drawGrid(target, scale) {
+    const step = Math.max(10, state.settings.gridStep), major = step * 5;
+    target.font = `${11 / scale}px "SF Mono","JetBrains Mono",ui-monospace,monospace`; target.textAlign = "left"; target.textBaseline = "top";
+    for (let x = 0; x <= state.settings.width; x += step) {
+      const isMajor = Math.abs(x % major) < .01; target.beginPath(); target.moveTo(x, 0); target.lineTo(x, state.settings.height); target.strokeStyle = isMajor ? "rgba(70,70,65,.11)" : "rgba(70,70,65,.06)"; target.lineWidth = (isMajor ? .9 : .5) / scale; target.stroke();
+      if (isMajor) { target.fillStyle = mapTheme.quietText; target.fillText(String(x).padStart(4, "0"), x + 6 / scale, 7 / scale); }
+    }
+    for (let y = 0; y <= state.settings.height; y += step) {
+      const isMajor = Math.abs(y % major) < .01; target.beginPath(); target.moveTo(0, y); target.lineTo(state.settings.width, y); target.strokeStyle = isMajor ? "rgba(70,70,65,.11)" : "rgba(70,70,65,.06)"; target.lineWidth = (isMajor ? .9 : .5) / scale; target.stroke();
+      if (isMajor) { target.save(); target.translate(7 / scale, y + 5 / scale); target.fillStyle = mapTheme.quietText; target.fillText(String(y).padStart(4, "0"), 0, 0); target.restore(); }
+    }
+  }
+
+  function drawObject(target, object, scale, clean) {
+    const selected = selectedIds.has(object.id) && !clean;
+    target.save(); target.lineJoin = "round"; target.lineCap = "round";
+    if (["building","road","water","freehand","land"].includes(object.type)) {
+      const closed=Shapes.isClosed(object),points=Shapes.path(object),width=object.width||3;
+      pathPoints(target,points,closed);
+      if(object.type==="land") {target.strokeStyle=selected?mapTheme.selection:mapTheme.shore;target.lineWidth=(selected?3:1.5)/scale;target.stroke();}
+      else if(object.type==="building") {target.fillStyle=object.color||mapTheme.building;target.fill();target.strokeStyle=selected?mapTheme.selection:mapTheme.buildingEdge;target.lineWidth=(selected?2.5:1)/scale;target.stroke();}
+      else if(object.type==="water"&&object.kind==="lake") {target.fillStyle=object.color||featureDefaults.water.color;target.fill();target.strokeStyle=selected?mapTheme.selection:mapTheme.waterEdge;target.lineWidth=(selected?2.5:1)/scale;target.stroke();}
+      else {
+        target.globalAlpha=object.type==="freehand"?(object.opacity??1):1;
+        if(object.type!=="freehand"||selected){target.strokeStyle=selected?mapTheme.selection:object.type==="road"?mapTheme.roadEdge:mapTheme.waterEdge;target.lineWidth=width+(selected?4:1.5)/scale;target.stroke();}
+        target.strokeStyle=object.color||featureDefaults[object.type]?.color||mapTheme.accent;target.lineWidth=width;target.stroke();
+      }
+      if(selected){target.globalAlpha=1;const p=centroid(object.points);drawText(target,object.name,p.x,p.y-12/scale,11/scale,mapTheme.text,"center",true,true);}
+    } else if (object.type === "region") {
+      pathPoints(target, object.points, true); target.globalAlpha = selected ? .18 : .10; target.fillStyle = object.color; target.fill(); target.globalAlpha = 1; target.strokeStyle = selected ? mapTheme.selection : object.color; target.lineWidth = (selected ? 2.5 : 1.5) / scale; target.setLineDash([9 / scale, 7 / scale]); target.stroke(); target.setLineDash([]);
+      const c = centroid(object.points); drawText(target, object.name, c.x, c.y, 12.5 / scale, mapTheme.text, "center", true, selected);
+    } else if (object.type === "route") {
+      if (selected) { pathPoints(target, object.points, false); target.strokeStyle = "rgba(82,106,117,.20)"; target.lineWidth = 12 / scale; target.stroke(); }
+      pathPoints(target, object.points, false); target.strokeStyle = routeColor(object); target.lineWidth = (object.style === "main" ? 5 : 3.5) / scale; target.setLineDash(object.style === "branch" ? [12 / scale, 8 / scale] : object.style === "risk" ? [3 / scale, 7 / scale] : []); target.stroke(); target.setLineDash([]); drawArrow(target, object.points, scale, routeColor(object));
+      const mid = object.points[Math.floor(object.points.length / 2)]; if (mid) drawText(target, object.name, mid.x, mid.y - 13 / scale, 11.5 / scale, mapTheme.text, "center", true, selected);
+    } else if (object.type === "poi") {
+      const p = object.points[0], tier = Number(object.tier) || 2, radius = ({1:14,2:10.5,3:5.5}[tier]) / scale;
+      target.save(); target.shadowColor = "rgba(0,0,0,.13)"; target.shadowBlur = (selected ? 7 : 4) / scale; target.shadowOffsetY = 1 / scale;
+      if (tier === 3) {
+        target.translate(p.x, p.y); target.rotate(Math.PI / 4); target.fillStyle = mapTheme.white; target.fillRect(-radius, -radius, radius * 2, radius * 2); target.strokeStyle = "rgba(37,37,34,.24)"; target.lineWidth = 1 / scale; target.strokeRect(-radius, -radius, radius * 2, radius * 2);
+      } else {
+        target.beginPath(); target.arc(p.x, p.y, radius, 0, Math.PI * 2); target.fillStyle = tier === 1 ? "#F8F5ED" : mapTheme.white; target.fill(); target.strokeStyle = "rgba(37,37,34,.14)"; target.lineWidth = 1 / scale; target.stroke();
+      }
+      target.restore();
+      target.beginPath(); target.arc(p.x, p.y, Math.max(2.2 / scale, radius * .28), 0, Math.PI * 2); target.fillStyle = tier === 1 ? mapTheme.text : object.color; target.fill();
+      if (selected) { target.beginPath(); target.arc(p.x, p.y, radius + 4.5 / scale, 0, Math.PI * 2); target.strokeStyle = mapTheme.selection; target.lineWidth = 2 / scale; target.stroke(); }
+      const showName = tier < 3 || selected || (clean ? $("export-labels").checked : view.zoom >= 1.4);
+      if (showName) drawText(target, object.name, p.x + radius + 7 / scale, p.y, 12 / scale, mapTheme.text, "left", true, selected);
+    } else if (object.type === "label") {
+      const p = object.points[0]; drawText(target, object.name, p.x, p.y, 13 / scale, mapTheme.text, "left", true, selected);
+    }
+    target.restore();
+  }
+  function drawRoads(target,scale,clean){
+    const roads=state.objects.filter(o=>o.type==="road");target.save();target.lineCap="round";target.lineJoin="round";
+    // All borders first, then all road surfaces: crossing paths form a clean junction.
+    roads.forEach(o=>{pathPoints(target,Shapes.path(o),false);target.strokeStyle=!clean&&selectedIds.has(o.id)?mapTheme.selection:mapTheme.roadEdge;target.lineWidth=(o.width||8)+(!clean&&selectedIds.has(o.id)?4:1.5)/scale;target.stroke();});
+    roads.forEach(o=>{pathPoints(target,Shapes.path(o),false);target.strokeStyle=o.color||featureDefaults.road.color;target.lineWidth=o.width||8;target.stroke();});target.restore();
+  }
+  function pathPoints(target, points, close) { if (!points.length) return; target.beginPath(); target.moveTo(points[0].x, points[0].y); for (let i = 1; i < points.length; i++) target.lineTo(points[i].x, points[i].y); if (close) target.closePath(); }
+  function routeColor(o) { return o.style === "main" ? mapTheme.routeMain : o.style === "risk" ? mapTheme.danger : o.color || mapTheme.routeBranch; }
+  function drawArrow(target, points, scale, color) { if (points.length < 2) return; const a = points[points.length - 2], b = points[points.length - 1], angle = Math.atan2(b.y - a.y, b.x - a.x), size = 15 / scale; target.save(); target.translate(b.x, b.y); target.rotate(angle); target.beginPath(); target.moveTo(0, 0); target.lineTo(-size, size * .55); target.lineTo(-size, -size * .55); target.closePath(); target.fillStyle = color; target.fill(); target.restore(); }
+  function drawText(target, text, x, y, size, color, align, background = false, selected = false) {
+    const label = text || "未命名";
+    target.save(); target.font = `500 ${size}px system-ui,-apple-system,"PingFang SC",sans-serif`; target.textAlign = align; target.textBaseline = "middle";
+    if (background) {
+      const metrics = target.measureText(label), padX = size * .42, padY = size * .24;
+      const left = align === "center" ? x - metrics.width / 2 - padX : x - padX;
+      const top = y - size / 2 - padY, width = metrics.width + padX * 2, height = size + padY * 2;
+      roundedRect(target, left, top, width, height, size * .42); target.fillStyle = "rgba(255,255,255,.84)"; target.fill();
+      if (selected) { target.strokeStyle = "rgba(101,124,135,.42)"; target.lineWidth = size * .08; target.stroke(); }
+    }
+    target.fillStyle = color || mapTheme.text; target.fillText(label, x, y); target.restore();
+  }
+  function centroid(points) { if (!points.length) return {x:0,y:0}; return { x: points.reduce((s,p)=>s+p.x,0)/points.length, y: points.reduce((s,p)=>s+p.y,0)/points.length }; }
+
+  function drawDraftAndCursor(target, scale) {
+    if (activeTool === "select") {
+      const objects=selection().filter(visibleObject);
+      if(objects.length===1 && !objects[0].locked && Shapes.canEditVertices(objects[0])) objects[0].points.forEach((p,i)=>{
+        target.beginPath();target.arc(p.x,p.y,5/scale,0,Math.PI*2);target.fillStyle=selectedVertex?.index===i?mapTheme.accent:mapTheme.white;target.fill();target.strokeStyle=mapTheme.selection;target.lineWidth=1.5/scale;target.stroke();
+      });
+      if(pointer.marquee){const a=pointer.startWorld,b=hoverWorld||a;target.fillStyle="rgba(101,124,135,.08)";target.strokeStyle=mapTheme.accent;target.lineWidth=1/scale;target.fillRect(a.x,a.y,b.x-a.x,b.y-a.y);target.strokeRect(a.x,a.y,b.x-a.x,b.y-a.y);}
+    }
+    if(calibration?.length){const a=calibration[0];target.beginPath();target.arc(a.x,a.y,5/scale,0,Math.PI*2);target.fillStyle=mapTheme.accent;target.fill();if(hoverWorld){target.beginPath();target.moveTo(a.x,a.y);target.lineTo(hoverWorld.x,hoverWorld.y);target.strokeStyle=mapTheme.accent;target.lineWidth=2/scale;target.stroke();}}
+    if (draft.length) {
+      const pts = hoverWorld && insideWorld(hoverWorld) ? [...draft, hoverWorld] : draft;
+      if(featureDefaults[activeTool]){target.save();target.globalAlpha=.7;drawObject(target,makeFeature(pts),scale,true);target.restore();}
+      pathPoints(target, pts, closedDraft() && draft.length > 2); target.strokeStyle = mapTheme.selection; target.lineWidth = 1 / scale; target.setLineDash([8 / scale, 7 / scale]); target.stroke(); target.setLineDash([]);
+      draft.forEach(p => { target.beginPath(); target.arc(p.x, p.y, 4 / scale, 0, Math.PI * 2); target.fillStyle = mapTheme.selection; target.fill(); });
+    }
+    if(pointer.building){target.save();target.globalAlpha=.8;drawObject(target,buildingFromGesture(pointer.startWorld,pointer.currentWorld||pointer.startWorld,pointer.square),scale,true);target.restore();}
+    if(pointer.stroke)drawObject(target,makeFeature(pointer.stroke),scale,true);
+    if (activeTool === "elevation" && hoverWorld && insideWorld(hoverWorld)) {
+      const radius = Number(ui.brushRadius.value), edgeX = hoverWorld.x + radius;
+      target.beginPath(); target.arc(hoverWorld.x, hoverWorld.y, radius, 0, Math.PI * 2); target.fillStyle = "rgba(101,124,135,.08)"; target.fill(); target.strokeStyle = "rgba(82,106,117,.70)"; target.lineWidth = 1.5 / scale; target.stroke();
+      target.beginPath(); target.moveTo(hoverWorld.x, hoverWorld.y); target.lineTo(edgeX, hoverWorld.y); target.strokeStyle = "rgba(82,106,117,.62)"; target.lineWidth = 1 / scale; target.setLineDash([5 / scale, 4 / scale]); target.stroke(); target.setLineDash([]);
+      target.beginPath(); target.arc(hoverWorld.x, hoverWorld.y, 2.5 / scale, 0, Math.PI * 2); target.fillStyle = mapTheme.selection; target.fill();
+      drawText(target, `${radius} m`, hoverWorld.x + radius * .5, hoverWorld.y - 13 / scale, 10.5 / scale, mapTheme.secondaryText, "center", false, false);
+    }
+  }
+
+  function drawMapFurniture(target, width, height, t, full) {
+    const unit = Math.min(width,height) / 1000;
+    target.save(); target.shadowColor = "rgba(0,0,0,.05)"; target.shadowBlur = 7 * unit; target.shadowOffsetY = 2 * unit;
+    target.fillStyle = "rgba(255,255,255,.84)"; roundedRect(target, t.ox + 14 * unit, t.oy + 14 * unit, 310 * unit, 54 * unit, 7 * unit); target.fill(); target.restore();
+    target.fillStyle = mapTheme.text; target.font = `600 ${15 * unit}px system-ui,-apple-system,"PingFang SC",sans-serif`; target.textAlign = "left"; target.fillText(state.settings.name, t.ox + 27 * unit, t.oy + 36 * unit);
+    target.fillStyle = mapTheme.quietText; target.font = `500 ${8.5 * unit}px "SF Mono","JetBrains Mono",ui-monospace,monospace`; target.fillText(`${state.settings.width} × ${state.settings.height} M · TOP-DOWN`, t.ox + 27 * unit, t.oy + 55 * unit);
+    const nx = t.ox + state.settings.width * t.scale - 48 * unit, ny = t.oy + 46 * unit;
+    target.fillStyle = mapTheme.secondaryText; target.textAlign = "center"; target.font = `650 ${14 * unit}px system-ui,-apple-system,sans-serif`; target.fillText("N", nx, ny - 15 * unit); target.beginPath(); target.moveTo(nx, ny); target.lineTo(nx - 7 * unit, ny + 25 * unit); target.lineTo(nx, ny + 20 * unit); target.lineTo(nx + 7 * unit, ny + 25 * unit); target.closePath(); target.fill();
+    drawScaleBar(target, width, height, t, unit);
+    if (!full) { const zoomText = `${Math.round(view.zoom * 100)}%`; $("zoom-label").textContent = zoomText; const statusZoom = $("status-zoom"); if (statusZoom) statusZoom.textContent = `Zoom: ${zoomText}`; }
+  }
+
+  function drawScaleBar(target, width, height, t, unit) {
+    const desiredPx = 170 * unit, metersRaw = desiredPx / t.scale;
+    const candidates = [10,20,25,50,100,200,250,500,1000,2000,2500,5000];
+    const meters = candidates.reduce((best,v)=>Math.abs(v-metersRaw)<Math.abs(best-metersRaw)?v:best,candidates[0]);
+    const px = meters * t.scale, x = 25 * unit, y = height - 37 * unit;
+    target.save(); target.fillStyle = "rgba(255,255,255,.82)"; roundedRect(target, x - 10 * unit, y - 20 * unit, px + 20 * unit, 44 * unit, 6 * unit); target.fill(); target.restore();
+    target.fillStyle = mapTheme.text; target.fillRect(x, y, px / 2, 5 * unit); target.fillStyle = "#fff"; target.fillRect(x + px / 2, y, px / 2, 5 * unit); target.strokeStyle = "rgba(37,37,34,.35)"; target.lineWidth = 1 * unit; target.strokeRect(x, y, px, 5 * unit);
+    target.fillStyle = mapTheme.secondaryText; target.font = `500 ${9 * unit}px "SF Mono","JetBrains Mono",ui-monospace,monospace`; target.textAlign = "left"; target.fillText("0", x, y + 18 * unit); target.textAlign = "right"; target.fillText(`${meters} m`, x + px, y + 18 * unit);
+  }
+
+  function roundedRect(target, x, y, width, height, radius) {
+    if (typeof target.roundRect === "function") { target.beginPath(); target.roundRect(x, y, width, height, radius); return; }
+    const r = Math.min(radius, width / 2, height / 2); target.beginPath(); target.moveTo(x + r, y); target.arcTo(x + width, y, x + width, y + height, r); target.arcTo(x + width, y + height, x, y + height, r); target.arcTo(x, y + height, x, y, r); target.arcTo(x, y, x + width, y, r); target.closePath();
+  }
+
+  function setTool(tool) {
+    if(pointer.down&&pointer.changed)commitHistory();pointer={down:false};
+    const previous=activeTool;
+    if(featureDefaults[previous])Object.assign(featureDefaults[previous],{color:ui.drawColor.value,width:Number($("feature-width").value),smooth:$("feature-smooth").checked,opacity:Number($("feature-opacity").value)});
+    activeTool = tool; draft = []; selectedId = tool === "select" ? selectedId : null;
+    if(tool!=="select"){selectedIds.clear();selectedVertex=null;} calibration=null;
+    document.querySelectorAll(".tool").forEach(b => b.classList.toggle("active", b.dataset.tool === tool));
+    $("active-tool-name").textContent = toolInfo[tool][0]; $("tool-help").textContent = toolInfo[tool][1]; $("tool-panel-title").textContent = toolInfo[tool][0];
+    $("brush-settings").classList.toggle("hidden", tool !== "elevation");
+    const drawing = ["region","route","poi","label","building","road","water","freehand","land"].includes(tool); $("draw-settings").classList.toggle("hidden", !drawing); $("generic-tool-settings").classList.toggle("hidden", drawing || tool === "elevation");
+    if(featureDefaults[tool]){const pref=featureDefaults[tool];ui.drawColor.value=pref.color;$("feature-width").value=pref.width||3;$("feature-smooth").checked=pref.smooth!==false;$("feature-opacity").value=pref.opacity??1;if(previous!==tool)ui.drawName.value={building:"建筑",road:"道路",water:"水体",freehand:"手绘标记",land:"陆地"}[tool];}
+    $("building-settings").classList.toggle("hidden",tool!=="building");$("water-kind-row").classList.toggle("hidden",tool!=="water");
+    $("feature-width-row").classList.toggle("hidden",!["road","freehand"].includes(tool)&&!(tool==="water"&&$("water-kind").value==="river"));
+    $("feature-smooth-row").classList.toggle("hidden",!["road","water"].includes(tool));$("feature-opacity-row").classList.toggle("hidden",tool!=="freehand");
+    $("route-style-row").classList.toggle("hidden", tool !== "route"); $("poi-tier-row").classList.toggle("hidden", tool !== "poi");
+    $("draw-help").textContent = featureDefaults[tool]?toolInfo[tool][1]:["region","route"].includes(tool)?"逐点单击绘制，按 Enter 或双击完成；Esc 取消。":"在地图中单击即可放置，之后可用选择工具移动。";
+    if (tool !== "select" && tool !== "pan" && tool !== "erase") activateTab("tool-panel");
+    canvas.style.cursor = tool === "pan" ? "grab" : tool === "elevation" ? "crosshair" : tool === "erase" ? "not-allowed" : "default";
+    updateSelectionUI(); updateDraftReadout(); scheduleRender();
+  }
+  function closedDraft(){return ["land","region"].includes(activeTool)||(activeTool==="building"&&$("building-shape").value==="polygon")||(activeTool==="water"&&$("water-kind").value==="lake");}
+  function makeFeature(points){
+    const o={id:0,type:activeTool,name:ui.drawName.value.trim()||toolInfo[activeTool][0],color:ui.drawColor.value,description:ui.drawDescription.value.trim(),points:points.map(p=>({...p}))};
+    if(["road","water","freehand"].includes(activeTool))o.width=clamp(Number($("feature-width").value)||3,.2,500);
+    if(["road","water"].includes(activeTool))o.smooth=$("feature-smooth").checked;
+    if(activeTool==="water")o.kind=$("water-kind").value;
+    if(activeTool==="freehand")o.opacity=Number($("feature-opacity").value);
+    if(activeTool==="building"){o.shape=$("building-shape").value;o.angle=clamp(Number($("building-angle").value)||0,-360,360);}
+    return o;
+  }
+  function buildingFromGesture(start,end,square=false){
+    const o=makeFeature([]),a=snapPoint(start),b=snapPoint(end);let width=Math.abs(b.x-a.x),height=Math.abs(b.y-a.y),x=Math.min(a.x,b.x),y=Math.min(a.y,b.y);
+    if(distance(start,end)<3/transformFor().scale){width=clamp(Number($("building-width").value)||30,1,2000);height=clamp(Number($("building-depth").value)||20,1,2000);x=a.x-width/2;y=a.y-height/2;}
+    if(square){width=height=Math.max(width,height);x=b.x<a.x?a.x-width:a.x;y=b.y<a.y?a.y-height:a.y;}
+    o.points=Shapes.shapePoints(o.shape,x,y,Math.max(1,width),Math.max(1,height),o.angle);return o;
+  }
+  function commitFeature(o){
+    o.id=state.nextId++;state.objects.push(o);setSelection([o.id]);
+    const layer={building:"buildings",road:"roads",water:"water",freehand:"freehand"}[o.type];
+    if(layer){state.layers[layer]=true;document.querySelector(`[data-layer="${layer}"]`).checked=true;}
+    if(o.type==="land"){state.settings.landMode="outline";$("land-mode").value="outline";}
+    draft=[];changedObjects();updateDraftReadout();
+  }
+
+  function activateTab(id) { document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === id)); document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === id)); }
+  function updateDraftReadout() { $("draft-readout").textContent = draft.length ? `正在绘制：${draft.length} 个控制点，Enter 完成` : "无正在绘制的对象"; }
+
+  function applyBrush(world, inverse) {
+    const radius = Number(ui.brushRadius.value), strength = Number(ui.brushStrength.value), target = Number(ui.targetElevation.value);
+    const rw = state.resolutionX, rh = state.resolutionY, mode = ui.brushMode.value, cw = state.settings.width / rw, ch = state.settings.height / rh;
+    const cx = world.x / cw, cy = world.y / ch, rx = radius / cw, ry = radius / ch;
+    const x0 = Math.max(0, Math.floor(cx-rx)), y0 = Math.max(0, Math.floor(cy-ry)), x1 = Math.min(rw-1, Math.ceil(cx+rx)), y1 = Math.min(rh-1, Math.ceil(cy+ry));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const wx = (x+.5)*cw, wy = (y+.5)*ch, dist = Math.hypot(wx-world.x, wy-world.y); if (dist > radius) continue;
+      const falloff = Math.pow(1-dist/radius, 1.5), i = y*rw+x; let value = state.heights[i];
+      if (mode === "raise" || mode === "lower") { let direction = mode === "raise" ? 1 : -1; if (inverse) direction *= -1; value += direction * strength * .18 * falloff; }
+      else if (mode === "flatten") value += (target-value) * Math.min(1,.08 + strength/180) * falloff;
+      else { let sum=0,count=0; for(let yy=Math.max(0,y-1);yy<=Math.min(rh-1,y+1);yy++)for(let xx=Math.max(0,x-1);xx<=Math.min(rw-1,x+1);xx++){sum+=state.heights[yy*rw+xx];count++;} value += (sum/count-value)*.28*falloff; }
+      state.heights[i] = clamp(value, state.settings.minElevation, state.settings.maxElevation);
+    }
+    invalidateTerrain(false, { x0: x0-1, y0: y0-1, x1: x1+1, y1: y1+1 }); state.hasTerrain = true; pointer.changed = true; scheduleRender();
+  }
+
+  function createPointObject(type, world) {
+    const object = { id: state.nextId++, type, name: ui.drawName.value.trim() || (type === "poi" ? "未命名 POI" : "文字标注"), color: ui.drawColor.value, description: ui.drawDescription.value.trim(), points: [{x:world.x,y:world.y}] };
+    if (type === "poi") object.tier = Number(ui.poiTier.value);
+    state.objects.push(object); setSelection([object.id]); commitHistory(); updateObjectList(); updateSelectionUI(); scheduleRender();
+  }
+  function finishDraft() {
+    const minPoints = closedDraft() ? 3 : 2; if (draft.length < minPoints) return;
+    if(featureDefaults[activeTool]){const o=makeFeature(draft);if(o.type==="building"){o.points=Shapes.rotate(o.points,o.angle);o.shape="polygon";}commitFeature(o);return;}
+    const object = { id: state.nextId++, type: activeTool, name: ui.drawName.value.trim() || (activeTool === "region" ? "未命名区域" : "未命名动线"), color: ui.drawColor.value, description: ui.drawDescription.value.trim(), points: draft.map(p=>({...p})) };
+    if (activeTool === "route") object.style = ui.routeStyle.value;
+    state.objects.push(object); setSelection([object.id]); draft=[]; commitHistory(); updateObjectList(); updateSelectionUI(); updateDraftReadout(); scheduleRender();
+  }
+
+  function hitTest(world) {
+    const scale = transformFor().scale, tolerance = 13 / scale;
+    const ordered=Shapes.TYPES.flatMap(type=>state.objects.filter(o=>o.type===type));
+    for (let i=ordered.length-1;i>=0;i--) {
+      const o=ordered[i]; if(o.locked || !visibleObject(o))continue;
+      if(["building","water","road","freehand","land"].includes(o.type)){
+        const pts=Shapes.path(o);if(Shapes.isClosed(o)&&o.type!=="land"&&pointInPolygon(world,pts))return o;
+        const tol=o.type==="land"?tolerance:Math.max(6/scale,(o.width||0)/2+3/scale);
+        for(let j=1;j<pts.length;j++)if(distanceToSegment(world,pts[j-1],pts[j])<tol)return o;
+        if(Shapes.isClosed(o)&&distanceToSegment(world,pts.at(-1),pts[0])<tol)return o;
+      }
+      if (o.type === "poi" && distance(world,o.points[0]) < 25/scale) return o;
+      if (o.type === "label" && distance(world,o.points[0]) < 35/scale) return o;
+      if (o.type === "route") for(let p=1;p<o.points.length;p++) if(distanceToSegment(world,o.points[p-1],o.points[p])<tolerance)return o;
+      if (o.type === "region" && pointInPolygon(world,o.points)) return o;
+    }
+    return null;
+  }
+  function distance(a,b){return Math.hypot(a.x-b.x,a.y-b.y)}
+  function distanceToSegment(p,a,b){const dx=b.x-a.x,dy=b.y-a.y,l=dx*dx+dy*dy;if(!l)return distance(p,a);const t=clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/l,0,1);return Math.hypot(p.x-(a.x+t*dx),p.y-(a.y+t*dy))}
+  function pointInPolygon(p, points){let inside=false;for(let i=0,j=points.length-1;i<points.length;j=i++){const a=points[i],b=points[j];if(((a.y>p.y)!==(b.y>p.y))&&(p.x<(b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x))inside=!inside;}return inside}
+
+  function moveSelected(dx,dy){const items=editableSelection();if(!items.length)return;translateObjects(items,dx,dy);pointer.changed=true;updateSelectionUI(false);scheduleRender()}
+  function deleteSelection(){
+    if(selectedVertex){const o=editableSelection().find(o=>o.id===selectedVertex.id);if(o && o.points.length>(Shapes.isClosed(o)?3:2)){o.points.splice(selectedVertex.index,1);selectedVertex=null;changedObjects();}return;}
+    const ids=new Set(editableSelection().map(o=>o.id));if(!ids.size)return;state.objects=state.objects.filter(o=>!ids.has(o.id));setSelection([]);changedObjects();
+  }
+
+  canvas.addEventListener("pointerdown", event => {
+    canvas.setPointerCapture(event.pointerId); const screen=canvasPoint(event), world=screenToWorld(screen); pointer={down:true,panning:false,painting:false,dragging:false,lastScreen:screen,lastWorld:world,startWorld:world,changed:false};
+    if (activeTool === "pan" || spaceHeld || event.button === 1) { pointer.panning=true; canvas.style.cursor="grabbing"; return; }
+    if(event.button!==0 && activeTool!=="elevation")return;
+    if(calibration){calibrationClick(world);return;}
+    if(activeTool==="select"){
+      if(event.altKey && insertVertex(world))return;
+      const vertex=event.shiftKey?null:vertexHit(world);
+      if(vertex){selectedVertex=vertex;pointer.vertex=vertex;updateSelectionUI();scheduleRender();return;}
+      const hit=hitTest(world);selectedVertex=null;
+      if(hit){const members=groupMembers(hit).map(o=>o.id);if(event.shiftKey){const add=!selectedIds.has(hit.id);members.forEach(id=>add?selectedIds.add(id):selectedIds.delete(id));selectedId=[...selectedIds].at(-1)??null;}else if(!selectedIds.has(hit.id))setSelection(members);pointer.dragging=selectedIds.has(hit.id);activateTab("object-panel");}
+      else {const r=state.reference;if(r?.visible && !r.locked && !event.shiftKey && world.x>=r.x && world.x<=r.x+r.width && world.y>=r.y && world.y<=r.y+r.height)pointer.reference=true;else{pointer.marquee=true;pointer.previous=event.shiftKey?[...selectedIds]:[];if(!event.shiftKey)setSelection([]);}}
+      updateSelectionUI();updateObjectList();scheduleRender();return;
+    }
+    if (!insideWorld(world)) return;
+    if (activeTool === "elevation") { pointer.painting=true; state.heights=state.heights.slice(); applyBrush(world,event.button===2); }
+    else if(activeTool==="building"&&$("building-shape").value!=="polygon"){pointer.building=true;pointer.currentWorld=world;pointer.square=event.shiftKey;scheduleRender();}
+    else if(activeTool==="freehand"){pointer.stroke=[{...world}];scheduleRender();}
+    else if (["region","route","road","water","land","building"].includes(activeTool)) { draft.push(snapPoint(world)); updateDraftReadout(); scheduleRender(); }
+    else if (activeTool === "poi" || activeTool === "label") createPointObject(activeTool,snapPoint(world));
+    else if (activeTool === "select") { const hit=hitTest(world); selectedId=hit?.id??null; pointer.dragging=Boolean(hit); updateSelectionUI(); updateObjectList(); if(hit)activateTab("object-panel"); scheduleRender(); }
+    else if (activeTool === "erase") { const hit=hitTest(world); if(hit){setSelection([hit.id]);deleteSelection();} }
+  });
+  canvas.addEventListener("pointermove", event => {
+    const screen=canvasPoint(event), world=screenToWorld(screen); hoverWorld=world; const z=elevationAt(world.x,world.y); $("coordinate-readout").textContent=`X ${Math.round(world.x).toString().padStart(4,"0")} M　Y ${Math.round(world.y).toString().padStart(4,"0")} M　Z ${Math.round(z)} M`;
+    if(pointer.down&&pointer.panning){view.panX+=screen.x-pointer.lastScreen.x;view.panY+=screen.y-pointer.lastScreen.y;pointer.lastScreen=screen;scheduleRender();return}
+    if(pointer.down&&pointer.painting&&insideWorld(world)){applyBrush(world,event.buttons===2||event.button===2)}
+    if(pointer.down&&pointer.building){pointer.currentWorld={x:clamp(world.x,0,state.settings.width),y:clamp(world.y,0,state.settings.height)};pointer.square=event.shiftKey;}
+    if(pointer.down&&pointer.stroke){const p={x:clamp(world.x,0,state.settings.width),y:clamp(world.y,0,state.settings.height)};if(distance(p,pointer.stroke.at(-1))>=1.5/transformFor().scale)pointer.stroke.push(p);}
+    if(pointer.down&&pointer.vertex){const o=state.objects.find(o=>o.id===pointer.vertex.id);const p=snapPoint(world);o.points[pointer.vertex.index]={x:clamp(p.x,0,state.settings.width),y:clamp(p.y,0,state.settings.height)};pointer.changed=true;updateSelectionUI(false);}
+    if(pointer.down&&pointer.reference){state.reference.x+=world.x-pointer.lastWorld.x;state.reference.y+=world.y-pointer.lastWorld.y;pointer.lastWorld=world;pointer.changed=true;syncReferenceUI();}
+    if(pointer.down&&pointer.dragging){const center=selectionCenter(editableSelection()),next=snapPoint({x:center.x+world.x-pointer.lastWorld.x,y:center.y+world.y-pointer.lastWorld.y});moveSelected(next.x-center.x,next.y-center.y);if(!state.snap || distance(next,center)>.001)pointer.lastWorld=world;}
+    scheduleRender();
+  });
+  function endPointer(event){
+    if(event.type!=="pointercancel"){
+      if(pointer.building)commitFeature(buildingFromGesture(pointer.startWorld,pointer.currentWorld||pointer.startWorld,pointer.square));
+      if(pointer.stroke){let points=Shapes.simplify(pointer.stroke,1.5/transformFor().scale);if(points.length===1)points.push({...points[0]});commitFeature(makeFeature(points));}
+    }
+    if(pointer.marquee && hoverWorld && distance(pointer.startWorld,hoverWorld)>3/transformFor().scale){const a=pointer.startWorld,b=hoverWorld,ids=new Set(pointer.previous);state.objects.filter(o=>!o.locked&&visibleObject(o)&&o.points.every(p=>p.x>=Math.min(a.x,b.x)&&p.x<=Math.max(a.x,b.x)&&p.y>=Math.min(a.y,b.y)&&p.y<=Math.max(a.y,b.y))).forEach(o=>groupMembers(o).filter(o=>!o.locked).forEach(p=>ids.add(p.id)));setSelection([...ids]);activateTab("object-panel");}
+    if(pointer.changed)commitHistory();pointer={down:false};updateSelectionUI();updateObjectList();canvas.style.cursor=activeTool==="pan"?"grab":activeTool==="elevation"?"crosshair":"default";try{canvas.releasePointerCapture(event.pointerId)}catch(_){}scheduleRender();
+  }
+  canvas.addEventListener("pointerup",endPointer);canvas.addEventListener("pointercancel",endPointer);
+  canvas.addEventListener("pointerleave",()=>{hoverWorld=null;scheduleRender()});
+  canvas.addEventListener("dblclick",()=>{if(draft.length){if(draft.length>1&&distance(draft.at(-1),draft.at(-2))<2/transformFor().scale)draft.pop();finishDraft();}});
+  canvas.addEventListener("contextmenu",e=>e.preventDefault());
+  canvas.addEventListener("wheel", event => {event.preventDefault();const before=screenToWorld(canvasPoint(event));view.zoom=clamp(view.zoom*(event.deltaY<0?1.12:.89),.45,5);const after=worldToScreen(before);const cursor=canvasPoint(event);view.panX+=cursor.x-after.x;view.panY+=cursor.y-after.y;scheduleRender()},{passive:false});
+
+  document.querySelectorAll(".tool").forEach(button=>button.addEventListener("click",()=>setTool(button.dataset.tool)));
+  const buildingGroup=document.querySelector(".building-tool-group");
+  buildingGroup.addEventListener("pointerleave",()=>buildingGroup.classList.remove("menu-dismissed"));
+  buildingGroup.addEventListener("keydown",event=>{if(event.key==="ArrowRight"){event.preventDefault();buildingGroup.classList.add("menu-open");buildingGroup.querySelector("[data-shape]").focus();}if(event.key==="Escape"){buildingGroup.classList.remove("menu-open");buildingGroup.classList.add("menu-dismissed");buildingGroup.querySelector(".tool").focus();}});
+  document.querySelectorAll("[data-shape]").forEach(button=>button.addEventListener("click",()=>{
+    $("building-shape").value=button.dataset.shape;document.querySelectorAll("[data-shape]").forEach(b=>b.classList.toggle("active",b===button));
+    buildingGroup.classList.remove("menu-open");buildingGroup.classList.add("menu-dismissed");setTool("building");
+  }));
+  $("building-shape").addEventListener("change",()=>{draft=[];document.querySelectorAll("[data-shape]").forEach(b=>b.classList.toggle("active",b.dataset.shape===$("building-shape").value));updateDraftReadout();scheduleRender();});
+  $("water-kind").addEventListener("change",()=>{draft=[];$("feature-width-row").classList.toggle("hidden",$("water-kind").value==="lake");updateDraftReadout();scheduleRender();});
+  ["building-width","building-depth","building-angle","feature-width","feature-smooth","feature-opacity"].forEach(id=>$(id).addEventListener("input",scheduleRender));
+  $("draw-land").addEventListener("click",()=>setTool("land"));
+  $("land-mode").addEventListener("change",()=>{state.settings.landMode=$("land-mode").value;setSelection([]);changedObjects();});
+  $("map-appearance").addEventListener("change",()=>{state.settings.mapAppearance=$("map-appearance").checked;commitHistory();scheduleRender();});
+  document.querySelectorAll(".tab").forEach(button=>button.addEventListener("click",()=>activateTab(button.dataset.tab)));
+  document.querySelectorAll("[data-layer]").forEach(input=>input.addEventListener("change",()=>{state.layers[input.dataset.layer]=input.checked;if(input.dataset.layer==="hillshade")invalidateTerrain(true);setSelection(selection().filter(visibleObject).map(o=>o.id));changedObjects();}));
+  $("zoom-in").addEventListener("click",()=>{view.zoom=clamp(view.zoom*1.2,.45,5);scheduleRender()});
+  $("zoom-out").addEventListener("click",()=>{view.zoom=clamp(view.zoom/1.2,.45,5);scheduleRender()});
+  $("fit-btn").addEventListener("click",resetView);
+  function resetView(){view={zoom:1,panX:0,panY:0};scheduleRender()}
+
+  ui.brushRadius.addEventListener("input",()=>{$("brush-radius-out").textContent=`${ui.brushRadius.value} M`;scheduleRender()});
+  ui.brushStrength.addEventListener("input",()=>$("brush-strength-out").textContent=`${ui.brushStrength.value} M`);
+  ui.targetElevation.addEventListener("input",()=>$("target-elevation-out").textContent=`${ui.targetElevation.value} M`);
+  ui.brushMode.addEventListener("change",()=>$("target-elevation-row").classList.toggle("hidden",ui.brushMode.value!=="flatten"));
+
+  $("resize-map").addEventListener("click",resizeMap);
+  $("snap-grid").addEventListener("change",()=>{state.snap=$("snap-grid").checked;commitHistory();});
+  [ui.name,ui.min,ui.max,ui.contour,ui.grid].forEach(input=>input.addEventListener("change",()=>{
+    state.settings.name=ui.name.value.trim()||"未命名大世界地图";
+    state.settings.minElevation=clamp(Number(ui.min.value),-1000,0);state.settings.maxElevation=clamp(Number(ui.max.value)||500,1,3000);
+    state.settings.contourStep=clamp(Number(ui.contour.value)||50,5,500);state.settings.gridStep=clamp(Number(ui.grid.value)||100,10,1000);
+    ui.targetElevation.min=state.settings.minElevation;ui.targetElevation.max=state.settings.maxElevation;invalidateTerrain(true);syncSettingsUI();commitHistory();scheduleRender();
+  }));
+
+  [ui.selectedName,ui.selectedColor,ui.selectedDescription,ui.selectedStyle,ui.selectedTier].forEach(input=>input.addEventListener("change",()=>{const o=state.objects.find(x=>x.id===selectedId);if(!o || o.locked || !visibleObject(o) || selectedIds.size!==1)return;o.name=ui.selectedName.value.trim()||"未命名对象";o.color=ui.selectedColor.value;o.description=ui.selectedDescription.value;o.style=ui.selectedStyle.value;o.tier=Number(ui.selectedTier.value);changedObjects();}));
+  $("delete-selected").addEventListener("click",deleteSelection);
+  ["selected-width","selected-smooth","selected-opacity"].forEach(id=>$(id).addEventListener("change",()=>{
+    const o=editableSelection()[0];if(!o||selection().length!==1)return;
+    if(id==="selected-width")o.width=clamp(Number($(id).value)||3,.2,500);
+    if(id==="selected-smooth")o.smooth=$(id).checked;
+    if(id==="selected-opacity")o.opacity=Number($(id).value);
+    changedObjects();
+  }));
+  ["selected-building-width","selected-building-depth","selected-building-angle"].forEach(id=>$(id).addEventListener("change",()=>{
+    const o=editableSelection()[0];if(!o||selection().length!==1||o.type!=="building")return;
+    const width=clamp(Number($("selected-building-width").value)||1,1,10000),height=clamp(Number($("selected-building-depth").value)||1,1,10000),angle=clamp(Number($("selected-building-angle").value)||0,-360,360);
+    o.points=Shapes.resizeBuilding(o,width,height,angle);o.angle=angle;selectedVertex=null;changedObjects();
+  }));
+  $("duplicate-selected").addEventListener("click",duplicateSelection);
+  $("lock-selected").addEventListener("click",()=>{const items=selection(),locked=items.some(o=>!o.locked);items.forEach(o=>o.locked=locked);selectedVertex=null;changedObjects();});
+  $("group-selected").addEventListener("click",()=>{const items=editableSelection();if(items.length<2)return;const id=crypto.randomUUID();items.forEach(o=>o.groupId=id);changedObjects();});
+  $("ungroup-selected").addEventListener("click",()=>{editableSelection().forEach(o=>delete o.groupId);changedObjects();});
+  [$("position-x"),$("position-y")].forEach(input=>input.addEventListener("change",()=>{
+    const items=editableSelection();if(!items.length)return;
+    const x=Number($("position-x").value),y=Number($("position-y").value);if(!Number.isFinite(x)||!Number.isFinite(y))return;
+    if(selectedVertex){const o=items.find(o=>o.id===selectedVertex.id);if(o)o.points[selectedVertex.index]={x:clamp(x,0,state.settings.width),y:clamp(y,0,state.settings.height)};}
+    else {const center=selectionCenter(items);translateObjects(items,x-center.x,y-center.y);}
+    changedObjects();
+  }));
+
+  function updateSelectionUI(updateFields=true){
+    const items=selection(),o=items.find(o=>o.id===selectedId)||items[0];
+    $("no-selection").classList.toggle("hidden",Boolean(o));$("selection-form").classList.toggle("hidden",!o);
+    $("status-selection").textContent=`Selected: ${items.length>1?items.length+" 个对象":o?.name||"—"}`;if(!o)return;
+    $("selection-count").textContent=selectedVertex?`顶点 ${selectedVertex.index+1}`:`${items.length} 个对象${o.groupId?" · 组合":""}`;
+    $("lock-selected").textContent=items.every(o=>o.locked)?"解锁":"锁定";
+    $("group-selected").disabled=editableSelection().length<2;$("ungroup-selected").disabled=!editableSelection().some(o=>o.groupId);
+    [ui.selectedName,ui.selectedColor,ui.selectedDescription,ui.selectedStyle,ui.selectedTier].forEach(input=>input.disabled=o.locked||!visibleObject(o)||items.length!==1);
+    [$("position-x"),$("position-y"),$("delete-selected")].forEach(input=>input.disabled=!editableSelection().length);
+    if(updateFields){ui.selectedName.value=o.name||"";ui.selectedColor.value=o.color||mapTheme.accent;ui.selectedDescription.value=o.description||"";ui.selectedStyle.value=o.style||"branch";ui.selectedTier.value=String(o.tier||2);}
+    $("selected-tier-row").classList.toggle("hidden",o.type!=="poi"||items.length!==1);$("selected-style-row").classList.toggle("hidden",o.type!=="route"||items.length!==1);
+    $("selected-building").classList.toggle("hidden",o.type!=="building"||items.length!==1);
+    $("selected-width-row").classList.toggle("hidden",items.length!==1||!(["road","freehand"].includes(o.type)||(o.type==="water"&&o.kind!=="lake")));
+    $("selected-smooth-row").classList.toggle("hidden",items.length!==1||!["road","water"].includes(o.type));
+    $("selected-opacity-row").classList.toggle("hidden",items.length!==1||o.type!=="freehand");
+    ["selected-building-width","selected-building-depth","selected-building-angle","selected-width","selected-smooth","selected-opacity"].forEach(id=>$(id).disabled=o.locked||!visibleObject(o)||items.length!==1);
+    if(updateFields){$("selected-width").value=o.width||3;$("selected-smooth").checked=Boolean(o.smooth);$("selected-opacity").value=o.opacity??1;if(o.type==="building"){const dim=Shapes.dimensions(o);$("selected-building-width").value=Math.round(dim.width*100)/100;$("selected-building-depth").value=Math.round(dim.height*100)/100;$("selected-building-angle").value=o.angle||0;}}
+    $("selected-type").textContent=items.length>1?"MULTI":o.type.toUpperCase();
+    const c=selectedVertex?o.points[selectedVertex.index]:selectionCenter(editableSelection().length?editableSelection():items);
+    if(c){$("position-x").value=Math.round(c.x*100)/100;$("position-y").value=Math.round(c.y*100)/100;$("selected-position").textContent=`X ${Math.round(c.x)} / Y ${Math.round(c.y)} / Z ${Math.round(elevationAt(c.x,c.y))}`;}
+  }
+  function updateObjectList(){
+    const list=$("object-list");list.replaceChildren();$("object-count").textContent=`${state.objects.length} 个对象`;
+    state.objects.forEach(o=>{const row=document.createElement("div");row.className=`object-entry${selectedIds.has(o.id)?" selected":""}${o.locked?" locked":""}`;
+      row.innerHTML=`<i style="--c:${escapeAttr(o.color||mapTheme.accent)}"></i><b>${escapeHtml(o.name||"未命名")}</b><span>${!visibleObject(o)?"已隐藏":o.groupId?"组合":o.type.toUpperCase()}</span>`;
+      const lock=document.createElement("button");lock.className="object-lock";lock.textContent=o.locked?"解":"锁";lock.title=o.locked?"解锁对象":"锁定对象";lock.addEventListener("click",e=>{e.stopPropagation();o.locked=!o.locked;changedObjects();});row.appendChild(lock);
+      row.addEventListener("click",e=>{setTool("select");const ids=o.groupId?state.objects.filter(p=>p.groupId===o.groupId).map(p=>p.id):[o.id];setSelection(e.shiftKey?[...new Set([...selectedIds,...ids])]:ids);activateTab("object-panel");updateSelectionUI();updateObjectList();scheduleRender();});list.appendChild(row);
+    });
+  }
+  function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]))}function escapeAttr(s){return String(s).replace(/["<>]/g,"")}
+
+  function syncSettingsUI(){ui.name.value=state.settings.name;ui.width.value=state.settings.width;ui.height.value=state.settings.height;ui.min.value=state.settings.minElevation;ui.max.value=state.settings.maxElevation;ui.contour.value=state.settings.contourStep;ui.grid.value=state.settings.gridStep;$("legend-min").textContent=`${state.settings.minElevation}m`;$("legend-max").textContent=`${state.settings.maxElevation}m`;const resolution=$("terrain-resolution");if(resolution)resolution.textContent=`${state.resolutionX} × ${state.resolutionY} px · ${state.cellSize} m/cell`}
+  function syncAllUI(){syncSettingsUI();$("land-mode").value=state.settings.landMode||"full";$("map-appearance").checked=state.settings.mapAppearance!==false;document.querySelectorAll("[data-layer]").forEach(input=>input.checked=state.layers?.[input.dataset.layer]!==false);$("snap-grid").checked=Boolean(state.snap);ui.targetElevation.min=state.settings.minElevation;ui.targetElevation.max=state.settings.maxElevation;syncReferenceUI();updateObjectList();updateSelectionUI();updateDraftReadout();scheduleRender()}
+
+  $("undo-btn").addEventListener("click",undo);$("redo-btn").addEventListener("click",redo);
+  $("new-btn").addEventListener("click",()=>{if(!confirm("新建地图会替换当前内容（可撤销），是否继续？"))return;state=freshState();invalidateTerrain(true);view={zoom:1,panX:0,panY:0};setSelection([]);calibration=null;draft=[];syncAllUI();commitHistory()});
+  $("sample-btn").addEventListener("click",()=>{if((state.hasTerrain||state.objects.length)&&!confirm("示例地形会覆盖当前海拔，是否继续？"))return;generateSampleTerrain();commitHistory();scheduleRender()});
+  function generateSampleTerrain(){const rw=state.resolutionX,rh=state.resolutionY;state.heights=new Float32Array(rw*rh);for(let y=0;y<rh;y++)for(let x=0;x<rw;x++){const nx=x/(rw-1),ny=y/(rh-1);const g=(cx,cy,r,a)=>a*Math.exp(-((nx-cx)**2+(ny-cy)**2)/(2*r*r));let z=18+g(.46,.28,.17,330)+g(.78,.5,.13,210)+g(.23,.68,.16,155)-g(.51,.62,.13,175)+Math.sin(nx*19+ny*7)*8+Math.cos(ny*16)*6;state.heights[y*rw+x]=clamp(z,state.settings.minElevation,state.settings.maxElevation)}state.hasTerrain=true;invalidateTerrain(true)}
+  $("save-btn").addEventListener("click",()=>{downloadBlob(new Blob([JSON.stringify(serializable())],{type:"application/json"}),safeFileName(state.settings.name)+".topdown.json");persistDraft();});
+  $("load-input").addEventListener("change",event=>{const file=event.target.files[0];if(!file)return;const reader=new FileReader();reader.onload=()=>{try{if((state.hasTerrain||state.objects.length||state.reference)&&!confirm("打开工程会替换当前内容（可撤销），继续？"))return;restore(JSON.parse(reader.result));commitHistory();}catch(error){alert(error.message)}};reader.readAsText(file);event.target.value=""});
+  $("export-btn").addEventListener("click",()=>{if(state.reference?.visible && $("export-reference").checked && !referenceImage){alert("底图正在载入，请稍后导出");return;}const out=document.createElement("canvas"),long=Number($("export-size").value),ratio=state.settings.width/state.settings.height;out.width=Math.round(ratio>=1?long:long*ratio);out.height=Math.round(ratio>=1?long/ratio:long);renderMap(out.getContext("2d"),out.width,out.height,true);out.toBlob(blob=>{if(blob)downloadBlob(blob,safeFileName(state.settings.name)+"_TopDown.png")},"image/png")});
+  $("reference-input").addEventListener("change",async event=>{
+    const file=event.target.files[0];event.target.value="";if(!file)return;
+    if(!["image/png","image/jpeg","image/webp"].includes(file.type)||file.size>20*1024*1024){alert("请选择 20 MB 以内的 PNG、JPEG 或 WebP 图片");return;}
+    if(state.reference&&!confirm("替换现有参考底图？此操作可以撤销。"))return;
+    try{
+      const src=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file);});
+      const img=new Image();await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject;img.src=src;});
+      const width=state.settings.width,height=width*img.height/img.width;
+      state.reference={src,name:file.name,x:0,y:0,width,height,opacity:.5,locked:true,visible:true};syncReferenceUI();commitHistory();scheduleRender();
+    }catch(_){alert("图片无法读取，请换一张图片");}
+  });
+  ["reference-visible","reference-locked","reference-opacity","reference-x","reference-y","reference-width"].forEach(id=>$(id).addEventListener("change",()=>{
+    const r=state.reference;if(!r)return;
+    if(["reference-x","reference-y","reference-width"].includes(id)&&r.locked){syncReferenceUI();return;}
+    const width=Number($("reference-width").value),x=Number($("reference-x").value),y=Number($("reference-y").value);
+    if(!Number.isFinite(width)||width<=0||!Number.isFinite(x)||!Number.isFinite(y)){syncReferenceUI();return;}
+    r.height*=width/r.width;r.width=width;r.x=x;r.y=y;r.opacity=Number($("reference-opacity").value);r.visible=$("reference-visible").checked;r.locked=$("reference-locked").checked;
+    calibration=null;syncReferenceUI();commitHistory();scheduleRender();
+  }));
+  $("reference-opacity").addEventListener("input",()=>$("reference-opacity-out").textContent=`${Math.round(Number($("reference-opacity").value)*100)}%`);
+  $("remove-reference").addEventListener("click",()=>{if(!state.reference)return;state.reference=null;calibration=null;syncReferenceUI();commitHistory();scheduleRender();});
+  $("calibrate-reference").addEventListener("click",()=>{if(!state.reference)return;setTool("select");state.reference.visible=true;calibration=[];$("draft-readout").textContent="标定：请选择第一点 · Esc 取消";scheduleRender();});
+  function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}function safeFileName(name){return(name||"TopDownMap").replace(/[\\/:*?"<>|]/g,"_")}
+
+  window.addEventListener("keydown",event=>{
+    const editing=/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName),mod=event.ctrlKey||event.metaKey,key=event.key.toLowerCase();
+    if(mod&&key==="s"){event.preventDefault();document.activeElement.blur();$("save-btn").click();return;}
+    if(editing)return;if(event.code==="Space"){spaceHeld=true;event.preventDefault();return;}
+    if(mod){
+      if(["z","y","d","g","a"].includes(key))event.preventDefault();
+      if(key==="z")event.shiftKey?redo():undo();else if(key==="y")redo();else if(key==="d")duplicateSelection();else if(key==="g")$(event.shiftKey?"ungroup-selected":"group-selected").click();else if(key==="a"){setSelection(state.objects.filter(o=>visibleObject(o)&&!o.locked).map(o=>o.id));updateSelectionUI();updateObjectList();scheduleRender();}return;
+    }
+    if(event.key==="Enter")finishDraft();else if(event.key==="Escape"){draft=[];calibration=null;selectedVertex=null;pointer.building=false;pointer.stroke=null;buildingGroup.classList.remove("menu-open");updateDraftReadout();scheduleRender();}
+    else if(event.key==="Delete"||event.key==="Backspace"){event.preventDefault();deleteSelection();}
+    else {const shortcuts={v:"select",h:"pan",b:"elevation",g:"region",r:"route",p:"poi",t:"label",e:"erase",a:"building",d:"road",w:"water",f:"freehand"};if(shortcuts[key])setTool(shortcuts[key]);}
+  });
+  window.addEventListener("keyup",event=>{if(event.code==="Space")spaceHeld=false});window.addEventListener("resize",resizeCanvasBacking);
+
+  window.addEventListener("blur",()=>{spaceHeld=false;});
+  window.addEventListener("beforeunload",e=>{if(pendingSave||pointer.changed){e.preventDefault();e.returnValue="";}});
+  document.addEventListener("visibilitychange",()=>{if(document.hidden&&pendingSave){clearTimeout(saveTimer);persistDraft();}});
+  async function start(){
+    const shell=document.querySelector(".app-shell");shell.inert=true;
+    try{
+      const db=await database();const saved=await new Promise((resolve,reject)=>{const request=db.transaction("projects").objectStore("projects").get("current");request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+      if(saved){restoreSnapshot(saved);saveStatus("已恢复本地工程");}
+      else {const legacy=localStorage.getItem(STORAGE_KEY);if(legacy){restore(JSON.parse(legacy));queueSave();}else saveStatus("新工程");}
+    }catch(_){saveStatus("本地恢复不可用 · 请手动保存",true);}
+    syncAllUI();history=[snapshot()];historyIndex=0;updateHistoryButtons();setTool("select");shell.inert=false;resizeCanvasBacking();
+  }
+  start();
+})();
