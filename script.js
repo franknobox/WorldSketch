@@ -8,6 +8,14 @@
   const STORAGE_KEY = "topdown-map-editor-v1";
   const $ = (id) => document.getElementById(id);
   const Shapes = window.MapShapes;
+  const waterSurface = new WaterSurface();
+  let surfaceHeights = null, surfaceHeightsVersion = -1;
+  function prepareWaterTerrain(){
+    const changed=waterSurface.prepare(state,terrainVersion,rawElevationAt);
+    if(changed||surfaceHeightsVersion!==terrainVersion){surfaceHeights=waterSurface.field(state);surfaceHeightsVersion=terrainVersion;}
+    return surfaceHeights;
+  }
+  const objectTypeNames = {land:"陆地",region:"区域",water:"水体",road:"道路",building:"建筑",route:"动线",poi:"POI",label:"文字",freehand:"手绘标记"};
   const featureDefaults = {building:{color:"#e4e3dc"},road:{color:"#e5dec9",width:8},water:{color:"#9ebfc9",width:16},freehand:{color:"#b65d51",width:3},land:{color:"#cbd2be"}};
 
   const ui = {
@@ -60,6 +68,7 @@
   let referenceSource = null;
   let calibration = null;
   let revision = 0, pendingSave = false, saveTimer = null, databasePromise = null;
+  let projectSync = null, localWrites = Promise.resolve();
   let hoverWorld = null;
   let draft = [];
   let pointer = { down: false, panning: false, painting: false, dragging: false, lastScreen: null, lastWorld: null, changed: false };
@@ -70,9 +79,65 @@
   const terrainRaster = document.createElement("canvas");
   const terrainRasterCtx = terrainRaster.getContext("2d", { alpha: false });
   let terrainRasterDirty = true;
+  let terrainRasterFullDirty = true;
   let terrainDirtyBounds = null;
   let contourCache = [];
   let contoursDirty = true;
+  let terrainRasterFor3D = false;
+  let viewMode = "2d", terrainView = null, terrainVersion = 0, surfaceKey = "";
+  let meshVersion=-1,meshLandKey="",meshDirtyBounds=null,meshFullDirty=true;
+  let lastSurfaceTime=0,surfaceTimer=null;
+  const surfaceCanvas = document.createElement("canvas");
+  const surfaceContext = surfaceCanvas.getContext("2d");
+
+  function syncTerrainView() {
+    prepareWaterTerrain();
+    const key = `${revision}:${terrainVersion}`;
+    terrainView.interacting=Boolean(pointer.painting);
+    const islands=state.objects.filter(o=>o.type==="land");
+    const landKey=`${waterSurface.key}:${state.settings.width}:${state.settings.height}:`+(state.settings.landMode==="outline"?JSON.stringify(islands.map(o=>o.points)):"full");
+    if(meshVersion!==terrainVersion||meshLandKey!==landKey){
+      terrainView.update(state,elevationAt,(x,y)=>state.settings.landMode!=="outline"||islands.some(o=>pointInPolygon({x,y},o.points)),meshFullDirty||meshLandKey!==landKey?null:meshDirtyBounds,(x,y,h)=>waterSurface.apply(x,y,h));
+      meshVersion=terrainVersion;meshLandKey=landKey;meshFullDirty=false;meshDirtyBounds=null;
+    }
+    terrainView.syncBuildings(state,layerEnabled("buildings"),selectedIds);
+    const needsSurface=surfaceKey!==key||(pointer.changed&&!pointer.painting),now=performance.now();
+    if(needsSurface&&(!pointer.painting||now-lastSurfaceTime>=120)) {
+      clearTimeout(surfaceTimer);surfaceTimer=null;
+      const ratio=state.settings.width/state.settings.height;
+      const width=Math.round(ratio>=1?2048:2048*ratio),height=Math.round(ratio>=1?2048/ratio:2048);
+      if(surfaceCanvas.width!==width)surfaceCanvas.width=width;
+      if(surfaceCanvas.height!==height)surfaceCanvas.height=height;
+      renderMap(surfaceContext,surfaceCanvas.width,surfaceCanvas.height,true,true);
+      terrainView.texture.generateMipmaps=!pointer.painting;
+      terrainView.texture.minFilter=pointer.painting?THREE.LinearFilter:THREE.LinearMipmapLinearFilter;
+      terrainView.texture.needsUpdate=true;
+      surfaceKey=key;lastSurfaceTime=now;
+    }else if(needsSurface&&!surfaceTimer)surfaceTimer=setTimeout(()=>{surfaceTimer=null;if(viewMode==="3d")scheduleRender();},120-(now-lastSurfaceTime));
+    let preview=draft.length?[...draft,...(hoverWorld?[hoverWorld]:[])]:[];
+    if(pointer.stroke)preview=pointer.stroke;
+    if(pointer.building){preview=buildingFromGesture(pointer.startWorld,pointer.currentWorld||pointer.startWorld,pointer.square).points;preview=[...preview,preview[0]];}
+    terrainView.setOverlay(preview,hoverWorld,activeTool==="elevation"?Number(ui.brushRadius.value):0,selection().filter(visibleObject));
+    terrainView.resize();terrainView.draw();
+  }
+  function setViewMode(mode) {
+    if(mode===viewMode)return;
+    if(pointer.down)return;
+    try {
+      if(mode==="3d" && !terrainView)terrainView=new TerrainView($("canvas-wrap"),surfaceCanvas);
+      clearTimeout(surfaceTimer);surfaceTimer=null;
+      viewMode=mode;
+      if(mode==="3d"){syncTerrainView();if(!terrainView.initialized){terrainView.fit();terrainView.initialized=true;}}
+      terrainView?.setActive(mode==="3d");
+      $("canvas-wrap").classList.toggle("view-3d",mode==="3d");
+      $("view-2d").setAttribute("aria-pressed",String(mode==="2d"));
+      $("view-3d").setAttribute("aria-pressed",String(mode==="3d"));
+      $("zoom-label").textContent=mode==="3d"?"3D":`${Math.round(view.zoom*100)}%`;
+      scheduleRender();
+    } catch(error) {viewMode="2d";alert(`无法开启 3D 视图：${error.message}`);}
+  }
+  $("view-2d").addEventListener("click",()=>setViewMode("2d"));
+  $("view-3d").addEventListener("click",()=>setViewMode("3d"));
 
   function terrainSpec(settings) {
     const cellSize = Math.max(1, Math.ceil(Math.max(settings.width, settings.height) / MAX_TERRAIN_AXIS));
@@ -131,6 +196,7 @@
       if (!Number.isSafeInteger(o.id) || ids.has(o.id) || !Shapes.TYPES.includes(o.type) || !Array.isArray(o.points) || o.points.length < (Shapes.isClosed(o) ? 3 : ["route","road","water","freehand"].includes(o.type) ? 2 : 1) || o.points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) throw new Error("工程对象数据无效");
       if(o.width!==undefined && (!Number.isFinite(o.width)||o.width<=0))throw new Error("线宽数据无效");
       if(o.angle!==undefined&&!Number.isFinite(o.angle))throw new Error("建筑旋转数据无效");
+      if(o.buildingHeight!==undefined&&(!Number.isFinite(o.buildingHeight)||o.buildingHeight<0||o.buildingHeight>10000))throw new Error("建筑高度应在 0—10000 m 之间");
       if(o.opacity!==undefined&&(!Number.isFinite(o.opacity)||o.opacity<0||o.opacity>1))throw new Error("标记透明度无效");
       ids.add(o.id); o.locked = Boolean(o.locked);
     }
@@ -187,18 +253,27 @@
   }
   function queueSave() {
     revision++; pendingSave = true; saveStatus("更改待保存…"); clearTimeout(saveTimer);
+    projectSync?.changed();
     saveTimer = setTimeout(persistDraft, 600);
   }
-  async function persistDraft() {
-    const version = revision, saved = snapshot();
-    try {
+  function writeDraft(saved, key = "current") {
+    const operation = localWrites.catch(()=>{}).then(async()=>{
       const db = await database();
       await new Promise((resolve, reject) => {
         const tx = db.transaction("projects", "readwrite");
-        tx.objectStore("projects").put(saved, "current");
+        tx.objectStore("projects").put(saved, key);
         tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
       });
-      if (version === revision) { pendingSave = false; saveStatus("本地已保存"); }
+    });
+    localWrites = operation; return operation;
+  }
+  async function persistDraft(silent = false) {
+    if (pointer.down || pointer.changed) { clearTimeout(saveTimer); saveTimer = setTimeout(persistDraft, 250); return; }
+    const version = revision, saved = snapshot();
+    saved._serverSync = projectSync?.metadata();
+    try {
+      await writeDraft(saved);
+      if (version === revision) { pendingSave = false; if (!silent) { saveStatus("本地已保存");projectSync?.saved(); } }
     } catch (_) { saveStatus("自动保存失败 · 请下载工程", true); }
   }
   function visibleObject(o) { return o.type==="land" ? state.settings.landMode==="outline" : layerEnabled({region:"regions",route:"routes",poi:"pois",label:"labels",building:"buildings",road:"roads",water:"water",freehand:"freehand"}[o.type]); }
@@ -225,7 +300,7 @@
     copies.forEach(o => {o.id = state.nextId++; o.name += " 副本"; o.locked = false; if (o.groupId) {if (!groups.has(o.groupId)) groups.set(o.groupId, crypto.randomUUID()); o.groupId = groups.get(o.groupId);}});
     translateObjects(copies, 20, 20); state.objects.push(...copies); setSelection(copies.map(o=>o.id)); changedObjects();
   }
-  function changedObjects() { commitHistory(); updateSelectionUI(); updateObjectList(); scheduleRender(); }
+  function changedObjects() { if(waterSurface.prepare(state,terrainVersion,rawElevationAt)){surfaceHeightsVersion=-1;invalidateTerrain(true);} commitHistory(); updateSelectionUI(); updateObjectList(); scheduleRender(); }
   function vertexHit(world) {
     const o = selection().length === 1 ? editableSelection()[0] : null;
     if (!o || !Shapes.canEditVertices(o)) return null;
@@ -276,7 +351,7 @@
     $("reference-opacity").value=r.opacity;$("reference-opacity-out").textContent=`${Math.round(r.opacity*100)}%`;
     $("reference-x").value=Math.round(r.x*100)/100;$("reference-y").value=Math.round(r.y*100)/100;$("reference-width").value=Math.round(r.width*100)/100;
     ["reference-x","reference-y","reference-width"].forEach(id=>$(id).disabled=r.locked);
-    if (referenceSource !== r.src) {referenceSource=r.src;referenceImage=null;const img=new Image();img.onload=()=>{if(referenceSource===r.src){referenceImage=img;scheduleRender();}};img.onerror=()=>saveStatus("底图无法读取，请重新导入",true);img.src=r.src;}
+    if (referenceSource !== r.src) {referenceSource=r.src;referenceImage=null;const img=new Image();img.onload=()=>{if(referenceSource===r.src){referenceImage=img;surfaceKey="";scheduleRender();}};img.onerror=()=>saveStatus("底图无法读取，请重新导入",true);img.src=r.src;}
   }
   function drawReference(target,full) {const r=state.reference;if(!r?.visible || !referenceImage || (full && !$("export-reference").checked))return;target.save();target.globalAlpha=r.opacity;target.drawImage(referenceImage,r.x,r.y,r.width,r.height);target.restore();}
   function calibrationClick(world) {
@@ -312,6 +387,7 @@
     return { x: (event.clientX - rect.left) * canvas.width / rect.width, y: (event.clientY - rect.top) * canvas.height / rect.height };
   }
   function screenToWorld(point) {
+    if(viewMode==="3d")return terrainView.pick(point,canvas.width,canvas.height,activeTool==="select"||activeTool==="erase")||{x:NaN,y:NaN};
     const t = transformFor();
     return { x: (point.x - t.ox) / t.scale, y: (point.y - t.oy) / t.scale };
   }
@@ -319,7 +395,7 @@
   function insideWorld(p) { return p.x >= 0 && p.y >= 0 && p.x <= state.settings.width && p.y <= state.settings.height; }
   function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
 
-  function elevationAt(x, y) {
+  function rawElevationAt(x, y) {
     const rw = state.resolutionX, rh = state.resolutionY;
     const gx = clamp(x / state.settings.width * (rw - 1), 0, rw - 1);
     const gy = clamp(y / state.settings.height * (rh - 1), 0, rh - 1);
@@ -328,14 +404,15 @@
     const a = state.heights[y0 * rw + x0], b = state.heights[y0 * rw + x1], c = state.heights[y1 * rw + x0], d = state.heights[y1 * rw + x1];
     return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
   }
+  function elevationAt(x,y){return waterSurface.apply(x,y,rawElevationAt(x,y));}
 
   const elevationStops = [
-    [0, [200, 214, 217]],
-    [.20, [205, 212, 200]],
-    [.43, [217, 214, 194]],
-    [.68, [199, 183, 149]],
-    [.84, [169, 144, 115]],
-    [1, [230, 229, 223]]
+    [0, [91, 126, 132]],
+    [.20, [135, 159, 119]],
+    [.43, [169, 184, 132]],
+    [.68, [202, 198, 153]],
+    [.84, [221, 209, 177]],
+    [1, [242, 235, 215]]
   ];
   function elevationColor(value, shade = 0) {
     const range = Math.max(1, state.settings.maxElevation - state.settings.minElevation);
@@ -358,11 +435,19 @@
   }
 
   function invalidateTerrain(full = false, bounds = null) {
+    if(bounds&&waterSurface.items.length)bounds=waterSurface.expandBounds(bounds,state);
+    terrainVersion++;
+    if(full||!bounds){meshFullDirty=true;meshDirtyBounds=null;}
+    else if(!meshFullDirty){
+      const world={x0:bounds.x0*state.settings.width/state.resolutionX,y0:bounds.y0*state.settings.height/state.resolutionY,x1:(bounds.x1+1)*state.settings.width/state.resolutionX,y1:(bounds.y1+1)*state.settings.height/state.resolutionY};
+      if(!meshDirtyBounds)meshDirtyBounds=world;
+      else{meshDirtyBounds.x0=Math.min(meshDirtyBounds.x0,world.x0);meshDirtyBounds.y0=Math.min(meshDirtyBounds.y0,world.y0);meshDirtyBounds.x1=Math.max(meshDirtyBounds.x1,world.x1);meshDirtyBounds.y1=Math.max(meshDirtyBounds.y1,world.y1);}
+    }
     terrainRasterDirty = true;
     contoursDirty = true;
-    if (full || !bounds) terrainDirtyBounds = null;
-    else if (!terrainDirtyBounds) terrainDirtyBounds = { ...bounds };
-    else {
+    if (full || !bounds) {terrainRasterFullDirty=true;terrainDirtyBounds=null;}
+    else if (!terrainRasterFullDirty && !terrainDirtyBounds) terrainDirtyBounds = { ...bounds };
+    else if (!terrainRasterFullDirty) {
       terrainDirtyBounds.x0 = Math.min(terrainDirtyBounds.x0, bounds.x0); terrainDirtyBounds.y0 = Math.min(terrainDirtyBounds.y0, bounds.y0);
       terrainDirtyBounds.x1 = Math.max(terrainDirtyBounds.x1, bounds.x1); terrainDirtyBounds.y1 = Math.max(terrainDirtyBounds.y1, bounds.y1);
     }
@@ -370,10 +455,11 @@
 
   function layerEnabled(name) { const input = document.querySelector(`[data-layer="${name}"]`); return !input || input.checked; }
   function scheduleRender() { if (rafPending) return; rafPending = true; requestAnimationFrame(() => { rafPending = false; render(); }); }
-  function render() { renderMap(ctx, canvas.width, canvas.height, false); }
+  function render() { if(viewMode==="3d")syncTerrainView();else renderMap(ctx, canvas.width, canvas.height, false); }
 
-  function renderMap(target, width, height, full) {
-    const t = transformFor(width, height, full);
+  function renderMap(target, width, height, full, surface = false) {
+    if(terrainRasterFor3D!==surface){terrainRasterFor3D=surface;terrainRasterDirty=true;terrainRasterFullDirty=true;terrainDirtyBounds=null;}
+    const t = surface ? {scale:width/state.settings.width,ox:0,oy:0} : transformFor(width, height, full);
     target.save();
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.clearRect(0, 0, width, height);
@@ -390,23 +476,23 @@
       target.clip(mask);
     }
     target.fillStyle=mapTheme.land;target.fillRect(0,0,state.settings.width,state.settings.height);
-    if (layerEnabled("terrain")) {target.save();target.globalAlpha=state.settings.mapAppearance!==false ? .45 : 1;drawTerrain(target, t.scale);target.restore();}
+    if (layerEnabled("terrain")) {target.save();target.globalAlpha=state.settings.mapAppearance!==false ? .85 : 1;drawTerrain(target, t.scale);target.restore();}
     if (layerEnabled("contours")) {target.save();if(state.settings.mapAppearance!==false)target.globalAlpha=.5;drawContours(target,t.scale);target.restore();}
     if (layerEnabled("grid")) drawGrid(target, t.scale);
     target.restore();
     if(state.settings.landMode==="outline")islands.forEach(o=>drawObject(target,o,t.scale,full));
-    drawReference(target, full);
+    drawReference(target, surface ? false : full);
     if (layerEnabled("regions")) state.objects.filter(o => o.type === "region").forEach(o => drawObject(target, o, t.scale, full));
     if(layerEnabled("water"))state.objects.filter(o=>o.type==="water").forEach(o=>drawObject(target,o,t.scale,full));
     if(layerEnabled("roads"))drawRoads(target,t.scale,full);
-    if(layerEnabled("buildings"))state.objects.filter(o=>o.type==="building").forEach(o=>drawObject(target,o,t.scale,full));
+    if(layerEnabled("buildings"))state.objects.filter(o=>o.type==="building"&&(!surface||!(o.buildingHeight>0))).forEach(o=>drawObject(target,o,t.scale,full));
     if (layerEnabled("routes")) state.objects.filter(o => o.type === "route").forEach(o => drawObject(target, o, t.scale, full));
     if (layerEnabled("pois")) state.objects.filter(o => o.type === "poi").forEach(o => drawObject(target, o, t.scale, full));
     if (layerEnabled("labels")) state.objects.filter(o => o.type === "label").forEach(o => drawObject(target, o, t.scale, full));
     if(layerEnabled("freehand"))state.objects.filter(o=>o.type==="freehand").forEach(o=>drawObject(target,o,t.scale,full));
     if (!full) drawDraftAndCursor(target, t.scale);
     target.restore();
-    drawMapFurniture(target, width, height, t, full);
+    if(!surface)drawMapFurniture(target, width, height, t, full);
     target.restore();
     $("empty-tip").classList.toggle("hidden", state.hasTerrain || state.objects.length > 0 || Boolean(state.reference));
   }
@@ -418,26 +504,31 @@
   }
 
   function ensureTerrainRaster() {
+    const heights=prepareWaterTerrain();
     const rw = state.resolutionX, rh = state.resolutionY;
     const resized = terrainRaster.width !== rw || terrainRaster.height !== rh;
-    if (resized) { terrainRaster.width = rw; terrainRaster.height = rh; terrainDirtyBounds = null; terrainRasterDirty = true; }
+    if (resized) { terrainRaster.width = rw; terrainRaster.height = rh; terrainDirtyBounds = null; terrainRasterDirty = true;terrainRasterFullDirty=true; }
     if (!terrainRasterDirty) return;
-    const b = resized || !terrainDirtyBounds ? { x0: 0, y0: 0, x1: rw - 1, y1: rh - 1 } : terrainDirtyBounds;
-    const x0 = clamp(Math.floor(b.x0), 0, rw - 1), y0 = clamp(Math.floor(b.y0), 0, rh - 1), x1 = clamp(Math.ceil(b.x1), 0, rw - 1), y1 = clamp(Math.ceil(b.y1), 0, rh - 1);
+    const hillshade = layerEnabled("hillshade"),offset=Math.max(1,Math.round(rw/500));
+    const halo=hillshade&&!terrainRasterFor3D?offset:0;
+    const b = terrainRasterFullDirty || !terrainDirtyBounds ? { x0: 0, y0: 0, x1: rw - 1, y1: rh - 1 } : terrainDirtyBounds;
+    // A changed height also changes shading at neighboring samples outside the brush bounds.
+    const x0 = clamp(Math.floor(b.x0)-halo, 0, rw - 1), y0 = clamp(Math.floor(b.y0)-halo, 0, rh - 1), x1 = clamp(Math.ceil(b.x1)+halo, 0, rw - 1), y1 = clamp(Math.ceil(b.y1)+halo, 0, rh - 1);
     const w = x1 - x0 + 1, h = y1 - y0 + 1, image = terrainRasterCtx.createImageData(w, h), pixels = image.data;
-    const hillshade = layerEnabled("hillshade");
     let p = 0;
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-      const index = y * rw + x, elevation = state.heights[index];
+      const index = y * rw + x, elevation = heights[index];
       let shade = 0;
-      if (hillshade) {
-        const right = state.heights[y * rw + Math.min(rw - 1, x + 1)];
-        const down = state.heights[Math.min(rh - 1, y + 1) * rw + x];
-        shade = clamp((elevation - right) * .18 + (elevation - down) * .12, -24, 24);
+      if (hillshade && !terrainRasterFor3D) {
+        const left=heights[y*rw+Math.max(0,x-offset)],right=heights[y*rw+Math.min(rw-1,x+offset)];
+        const up=heights[Math.max(0,y-offset)*rw+x],down=heights[Math.min(rh-1,y+offset)*rw+x];
+        const gx=(right-left)/(2*offset*state.settings.width/rw),gy=(down-up)/(2*offset*state.settings.height/rh);
+        const light=(-gx-(-gy)+.9)/Math.sqrt(gx*gx+gy*gy+1)/Math.sqrt(2.81);
+        shade=clamp((light-.537)*105,-60,40);
       }
       const rgb = elevationRGB(elevation, shade); pixels[p++] = (rgb >> 16) & 255; pixels[p++] = (rgb >> 8) & 255; pixels[p++] = rgb & 255; pixels[p++] = 255;
     }
-    terrainRasterCtx.putImageData(image, x0, y0); terrainRasterDirty = false; terrainDirtyBounds = null;
+    terrainRasterCtx.putImageData(image, x0, y0); terrainRasterDirty = false;terrainRasterFullDirty=false; terrainDirtyBounds = null;
   }
 
   function drawContours(target, scale) {
@@ -451,16 +542,17 @@
     }
   }
   function rebuildContourCache() {
+    const heights=prepareWaterTerrain();
     const rw = state.resolutionX, rh = state.resolutionY, stride = Math.max(1, Math.ceil(Math.max(rw, rh) / 280));
     let min = Infinity, max = -Infinity;
-    for (let i = 0; i < state.heights.length; i += stride) { const value = state.heights[i]; if (value < min) min = value; if (value > max) max = value; }
+    for (let i = 0; i < heights.length; i += stride) { const value = heights[i]; if (value < min) min = value; if (value > max) max = value; }
     const step = Math.max(5, state.settings.contourStep), start = Math.ceil(min / step) * step;
     const cw = state.settings.width / Math.max(1, rw - 1), ch = state.settings.height / Math.max(1, rh - 1), cache = [];
     for (let level = start; level <= max; level += step) {
       const segments = [];
       for (let y = 0; y < rh - stride; y += stride) for (let x = 0; x < rw - stride; x += stride) {
         const x2 = Math.min(rw - 1, x + stride), y2 = Math.min(rh - 1, y + stride);
-        const a = state.heights[y * rw + x], b = state.heights[y * rw + x2], c = state.heights[y2 * rw + x2], d = state.heights[y2 * rw + x], pts = [];
+        const a = heights[y * rw + x], b = heights[y * rw + x2], c = heights[y2 * rw + x2], d = heights[y2 * rw + x], pts = [];
         addContourIntersection(pts, x * cw, y * ch, x2 * cw, y * ch, a, b, level); addContourIntersection(pts, x2 * cw, y * ch, x2 * cw, y2 * ch, b, c, level); addContourIntersection(pts, x2 * cw, y2 * ch, x * cw, y2 * ch, c, d, level); addContourIntersection(pts, x * cw, y2 * ch, x * cw, y * ch, d, a, level);
         if (pts.length === 2) segments.push([pts[0].x, pts[0].y, pts[1].x, pts[1].y]); else if (pts.length === 4) { segments.push([pts[0].x, pts[0].y, pts[1].x, pts[1].y]); segments.push([pts[2].x, pts[2].y, pts[3].x, pts[3].y]); }
       }
@@ -503,7 +595,7 @@
       }
       if(selected){target.globalAlpha=1;const p=centroid(object.points);drawText(target,object.name,p.x,p.y-12/scale,11/scale,mapTheme.text,"center",true,true);}
     } else if (object.type === "region") {
-      pathPoints(target, object.points, true); target.globalAlpha = selected ? .18 : .10; target.fillStyle = object.color; target.fill(); target.globalAlpha = 1; target.strokeStyle = selected ? mapTheme.selection : object.color; target.lineWidth = (selected ? 2.5 : 1.5) / scale; target.setLineDash([9 / scale, 7 / scale]); target.stroke(); target.setLineDash([]);
+      pathPoints(target, object.points, true); target.globalAlpha = selected ? Math.min(1,(object.opacity??.10)+.08) : (object.opacity??.10); target.fillStyle = object.color; target.fill(); target.globalAlpha = 1; target.strokeStyle = selected ? mapTheme.selection : object.color; target.lineWidth = (selected ? 2.5 : 1.5) / scale; target.setLineDash([9 / scale, 7 / scale]); target.stroke(); target.setLineDash([]);
       const c = centroid(object.points); drawText(target, object.name, c.x, c.y, 12.5 / scale, mapTheme.text, "center", true, selected);
     } else if (object.type === "route") {
       if (selected) { pathPoints(target, object.points, false); target.strokeStyle = "rgba(82,106,117,.20)"; target.lineWidth = 12 / scale; target.stroke(); }
@@ -581,11 +673,11 @@
     target.save(); target.shadowColor = "rgba(0,0,0,.05)"; target.shadowBlur = 7 * unit; target.shadowOffsetY = 2 * unit;
     target.fillStyle = "rgba(255,255,255,.84)"; roundedRect(target, t.ox + 14 * unit, t.oy + 14 * unit, 310 * unit, 54 * unit, 7 * unit); target.fill(); target.restore();
     target.fillStyle = mapTheme.text; target.font = `600 ${15 * unit}px system-ui,-apple-system,"PingFang SC",sans-serif`; target.textAlign = "left"; target.fillText(state.settings.name, t.ox + 27 * unit, t.oy + 36 * unit);
-    target.fillStyle = mapTheme.quietText; target.font = `500 ${8.5 * unit}px "SF Mono","JetBrains Mono",ui-monospace,monospace`; target.fillText(`${state.settings.width} × ${state.settings.height} M · TOP-DOWN`, t.ox + 27 * unit, t.oy + 55 * unit);
+    target.fillStyle = mapTheme.quietText; target.font = `500 ${8.5 * unit}px "SF Mono","JetBrains Mono",ui-monospace,monospace`; target.fillText(`${state.settings.width} × ${state.settings.height} m · 俯视图`, t.ox + 27 * unit, t.oy + 55 * unit);
     const nx = t.ox + state.settings.width * t.scale - 48 * unit, ny = t.oy + 46 * unit;
     target.fillStyle = mapTheme.secondaryText; target.textAlign = "center"; target.font = `650 ${14 * unit}px system-ui,-apple-system,sans-serif`; target.fillText("N", nx, ny - 15 * unit); target.beginPath(); target.moveTo(nx, ny); target.lineTo(nx - 7 * unit, ny + 25 * unit); target.lineTo(nx, ny + 20 * unit); target.lineTo(nx + 7 * unit, ny + 25 * unit); target.closePath(); target.fill();
     drawScaleBar(target, width, height, t, unit);
-    if (!full) { const zoomText = `${Math.round(view.zoom * 100)}%`; $("zoom-label").textContent = zoomText; const statusZoom = $("status-zoom"); if (statusZoom) statusZoom.textContent = `Zoom: ${zoomText}`; }
+    if (!full) { const zoomText = `${Math.round(view.zoom * 100)}%`; $("zoom-label").textContent = zoomText; const statusZoom = $("status-zoom"); if (statusZoom) statusZoom.textContent = `缩放：${zoomText}`; }
   }
 
   function drawScaleBar(target, width, height, t, unit) {
@@ -630,7 +722,7 @@
     if(["road","water"].includes(activeTool))o.smooth=$("feature-smooth").checked;
     if(activeTool==="water")o.kind=$("water-kind").value;
     if(activeTool==="freehand")o.opacity=Number($("feature-opacity").value);
-    if(activeTool==="building"){o.shape=$("building-shape").value;o.angle=clamp(Number($("building-angle").value)||0,-360,360);}
+    if(activeTool==="building"){o.shape=$("building-shape").value;o.angle=clamp(Number($("building-angle").value)||0,-360,360);o.buildingHeight=clamp(Number($("building-height").value)||0,0,10000);}
     return o;
   }
   function buildingFromGesture(start,end,square=false){
@@ -709,6 +801,10 @@
 
   canvas.addEventListener("pointerdown", event => {
     canvas.setPointerCapture(event.pointerId); const screen=canvasPoint(event), world=screenToWorld(screen); pointer={down:true,panning:false,painting:false,dragging:false,lastScreen:screen,lastWorld:world,startWorld:world,changed:false};
+    if(viewMode==="3d" && event.button===1){event.preventDefault();pointer.rotating=true;pointer.clientX=event.clientX;pointer.clientY=event.clientY;return;}
+    if(viewMode==="3d" && (activeTool==="pan"||spaceHeld) && event.button===0){event.preventDefault();pointer.cameraPan=true;pointer.clientX=event.clientX;pointer.clientY=event.clientY;return;}
+    if(event.button===2 && activeTool!=="elevation"){finishDraft();return;}
+    if(viewMode==="3d" && !Number.isFinite(world.x))return;
     if (activeTool === "pan" || spaceHeld || event.button === 1) { pointer.panning=true; canvas.style.cursor="grabbing"; return; }
     if(event.button!==0 && activeTool!=="elevation")return;
     if(calibration){calibrationClick(world);return;}
@@ -731,7 +827,14 @@
     else if (activeTool === "erase") { const hit=hitTest(world); if(hit){setSelection([hit.id]);deleteSelection();} }
   });
   canvas.addEventListener("pointermove", event => {
-    const screen=canvasPoint(event), world=screenToWorld(screen); hoverWorld=world; const z=elevationAt(world.x,world.y); $("coordinate-readout").textContent=`X ${Math.round(world.x).toString().padStart(4,"0")} M　Y ${Math.round(world.y).toString().padStart(4,"0")} M　Z ${Math.round(z)} M`;
+    if(viewMode==="3d" && pointer.down && (pointer.rotating||pointer.cameraPan)){
+      const dx=event.clientX-(pointer.clientX??event.clientX),dy=event.clientY-(pointer.clientY??event.clientY);
+      pointer.clientX=event.clientX;pointer.clientY=event.clientY;
+      if(pointer.rotating)terrainView.rotate(dx,dy);else terrainView.pan(dx,dy);
+      return;
+    }
+    const screen=canvasPoint(event), world=screenToWorld(screen); hoverWorld=world; const z=elevationAt(world.x,world.y); $("coordinate-readout").textContent=`X ${Math.round(world.x).toString().padStart(4,"0")} m　Y ${Math.round(world.y).toString().padStart(4,"0")} m　Z ${Math.round(z)} m`;
+    if(viewMode==="3d"&&!Number.isFinite(world.x)){hoverWorld=null;return;}
     if(pointer.down&&pointer.panning){view.panX+=screen.x-pointer.lastScreen.x;view.panY+=screen.y-pointer.lastScreen.y;pointer.lastScreen=screen;scheduleRender();return}
     if(pointer.down&&pointer.painting&&insideWorld(world)){applyBrush(world,event.buttons===2||event.button===2)}
     if(pointer.down&&pointer.building){pointer.currentWorld={x:clamp(world.x,0,state.settings.width),y:clamp(world.y,0,state.settings.height)};pointer.square=event.shiftKey;}
@@ -753,7 +856,22 @@
   canvas.addEventListener("pointerleave",()=>{hoverWorld=null;scheduleRender()});
   canvas.addEventListener("dblclick",()=>{if(draft.length){if(draft.length>1&&distance(draft.at(-1),draft.at(-2))<2/transformFor().scale)draft.pop();finishDraft();}});
   canvas.addEventListener("contextmenu",e=>e.preventDefault());
-  canvas.addEventListener("wheel", event => {event.preventDefault();const before=screenToWorld(canvasPoint(event));view.zoom=clamp(view.zoom*(event.deltaY<0?1.12:.89),.45,5);const after=worldToScreen(before);const cursor=canvasPoint(event);view.panX+=cursor.x-after.x;view.panY+=cursor.y-after.y;scheduleRender()},{passive:false});
+  canvas.addEventListener("wheel", event => {
+    event.preventDefault();
+    const delta=event.deltaY||event.deltaX;
+    if(!delta)return;
+    if(activeTool==="elevation"&&(event.shiftKey||event.ctrlKey)){
+      const input=event.ctrlKey?ui.brushStrength:ui.brushRadius;
+      input.value=String(clamp(Number(input.value)+(delta<0?1:-1)*Number(input.step),Number(input.min),Number(input.max)));
+      input.dispatchEvent(new Event("input"));
+      return;
+    }
+    if(viewMode==="3d"){terrainView.dolly(delta<0?.06:-.06);return;}
+    const before=screenToWorld(canvasPoint(event));
+    view.zoom=clamp(view.zoom*(delta<0?1.12:.89),.45,5);
+    const after=worldToScreen(before),cursor=canvasPoint(event);
+    view.panX+=cursor.x-after.x;view.panY+=cursor.y-after.y;scheduleRender();
+  },{passive:false});
 
   document.querySelectorAll(".tool").forEach(button=>button.addEventListener("click",()=>setTool(button.dataset.tool)));
   const buildingGroup=document.querySelector(".building-tool-group");
@@ -765,20 +883,20 @@
   }));
   $("building-shape").addEventListener("change",()=>{draft=[];document.querySelectorAll("[data-shape]").forEach(b=>b.classList.toggle("active",b.dataset.shape===$("building-shape").value));updateDraftReadout();scheduleRender();});
   $("water-kind").addEventListener("change",()=>{draft=[];$("feature-width-row").classList.toggle("hidden",$("water-kind").value==="lake");updateDraftReadout();scheduleRender();});
-  ["building-width","building-depth","building-angle","feature-width","feature-smooth","feature-opacity"].forEach(id=>$(id).addEventListener("input",scheduleRender));
+  ["building-width","building-depth","building-height","building-angle","feature-width","feature-smooth","feature-opacity"].forEach(id=>$(id).addEventListener("input",scheduleRender));
   $("draw-land").addEventListener("click",()=>setTool("land"));
   $("land-mode").addEventListener("change",()=>{state.settings.landMode=$("land-mode").value;setSelection([]);changedObjects();});
   $("map-appearance").addEventListener("change",()=>{state.settings.mapAppearance=$("map-appearance").checked;commitHistory();scheduleRender();});
   document.querySelectorAll(".tab").forEach(button=>button.addEventListener("click",()=>activateTab(button.dataset.tab)));
   document.querySelectorAll("[data-layer]").forEach(input=>input.addEventListener("change",()=>{state.layers[input.dataset.layer]=input.checked;if(input.dataset.layer==="hillshade")invalidateTerrain(true);setSelection(selection().filter(visibleObject).map(o=>o.id));changedObjects();}));
-  $("zoom-in").addEventListener("click",()=>{view.zoom=clamp(view.zoom*1.2,.45,5);scheduleRender()});
-  $("zoom-out").addEventListener("click",()=>{view.zoom=clamp(view.zoom/1.2,.45,5);scheduleRender()});
+  $("zoom-in").addEventListener("click",()=>{if(viewMode==="3d"){terrainView.dolly(.08);return;}view.zoom=clamp(view.zoom*1.2,.45,5);scheduleRender()});
+  $("zoom-out").addEventListener("click",()=>{if(viewMode==="3d"){terrainView.dolly(-.08);return;}view.zoom=clamp(view.zoom/1.2,.45,5);scheduleRender()});
   $("fit-btn").addEventListener("click",resetView);
-  function resetView(){view={zoom:1,panX:0,panY:0};scheduleRender()}
+  function resetView(){view={zoom:1,panX:0,panY:0};if(viewMode==="3d"){syncTerrainView();terrainView.fit();}scheduleRender()}
 
-  ui.brushRadius.addEventListener("input",()=>{$("brush-radius-out").textContent=`${ui.brushRadius.value} M`;scheduleRender()});
-  ui.brushStrength.addEventListener("input",()=>$("brush-strength-out").textContent=`${ui.brushStrength.value} M`);
-  ui.targetElevation.addEventListener("input",()=>$("target-elevation-out").textContent=`${ui.targetElevation.value} M`);
+  ui.brushRadius.addEventListener("input",()=>{$("brush-radius-out").textContent=`${ui.brushRadius.value} m`;scheduleRender()});
+  ui.brushStrength.addEventListener("input",()=>$("brush-strength-out").textContent=`${ui.brushStrength.value} m`);
+  ui.targetElevation.addEventListener("input",()=>$("target-elevation-out").textContent=`${ui.targetElevation.value} m`);
   ui.brushMode.addEventListener("change",()=>$("target-elevation-row").classList.toggle("hidden",ui.brushMode.value!=="flatten"));
 
   $("resize-map").addEventListener("click",resizeMap);
@@ -799,8 +917,9 @@
     if(id==="selected-opacity")o.opacity=Number($(id).value);
     changedObjects();
   }));
-  ["selected-building-width","selected-building-depth","selected-building-angle"].forEach(id=>$(id).addEventListener("change",()=>{
+  ["selected-building-width","selected-building-depth","selected-building-height","selected-building-angle"].forEach(id=>$(id).addEventListener("change",()=>{
     const o=editableSelection()[0];if(!o||selection().length!==1||o.type!=="building")return;
+    if(id==="selected-building-height"){o.buildingHeight=clamp(Number($(id).value)||0,0,10000);changedObjects();return;}
     const width=clamp(Number($("selected-building-width").value)||1,1,10000),height=clamp(Number($("selected-building-depth").value)||1,1,10000),angle=clamp(Number($("selected-building-angle").value)||0,-360,360);
     o.points=Shapes.resizeBuilding(o,width,height,angle);o.angle=angle;selectedVertex=null;changedObjects();
   }));
@@ -819,7 +938,7 @@
   function updateSelectionUI(updateFields=true){
     const items=selection(),o=items.find(o=>o.id===selectedId)||items[0];
     $("no-selection").classList.toggle("hidden",Boolean(o));$("selection-form").classList.toggle("hidden",!o);
-    $("status-selection").textContent=`Selected: ${items.length>1?items.length+" 个对象":o?.name||"—"}`;if(!o)return;
+    $("status-selection").textContent=`已选：${items.length>1?items.length+" 个对象":o?.name||"—"}`;if(!o)return;
     $("selection-count").textContent=selectedVertex?`顶点 ${selectedVertex.index+1}`:`${items.length} 个对象${o.groupId?" · 组合":""}`;
     $("lock-selected").textContent=items.every(o=>o.locked)?"解锁":"锁定";
     $("group-selected").disabled=editableSelection().length<2;$("ungroup-selected").disabled=!editableSelection().some(o=>o.groupId);
@@ -830,33 +949,33 @@
     $("selected-building").classList.toggle("hidden",o.type!=="building"||items.length!==1);
     $("selected-width-row").classList.toggle("hidden",items.length!==1||!(["road","freehand"].includes(o.type)||(o.type==="water"&&o.kind!=="lake")));
     $("selected-smooth-row").classList.toggle("hidden",items.length!==1||!["road","water"].includes(o.type));
-    $("selected-opacity-row").classList.toggle("hidden",items.length!==1||o.type!=="freehand");
-    ["selected-building-width","selected-building-depth","selected-building-angle","selected-width","selected-smooth","selected-opacity"].forEach(id=>$(id).disabled=o.locked||!visibleObject(o)||items.length!==1);
-    if(updateFields){$("selected-width").value=o.width||3;$("selected-smooth").checked=Boolean(o.smooth);$("selected-opacity").value=o.opacity??1;if(o.type==="building"){const dim=Shapes.dimensions(o);$("selected-building-width").value=Math.round(dim.width*100)/100;$("selected-building-depth").value=Math.round(dim.height*100)/100;$("selected-building-angle").value=o.angle||0;}}
-    $("selected-type").textContent=items.length>1?"MULTI":o.type.toUpperCase();
+    $("selected-opacity-row").classList.toggle("hidden",items.length!==1||!["freehand","region"].includes(o.type));
+    ["selected-building-width","selected-building-depth","selected-building-height","selected-building-angle","selected-width","selected-smooth","selected-opacity"].forEach(id=>$(id).disabled=o.locked||!visibleObject(o)||items.length!==1);
+    if(updateFields){$("selected-width").value=o.width||3;$("selected-smooth").checked=Boolean(o.smooth);$("selected-opacity").value=o.opacity??(o.type==="region"?.1:1);if(o.type==="building"){const dim=Shapes.dimensions(o);$("selected-building-width").value=Math.round(dim.width*100)/100;$("selected-building-depth").value=Math.round(dim.height*100)/100;$("selected-building-angle").value=o.angle||0;$("selected-building-height").value=o.buildingHeight??0;}}
+    $("selected-type").textContent=items.length>1?"多选":objectTypeNames[o.type]||"对象";
     const c=selectedVertex?o.points[selectedVertex.index]:selectionCenter(editableSelection().length?editableSelection():items);
     if(c){$("position-x").value=Math.round(c.x*100)/100;$("position-y").value=Math.round(c.y*100)/100;$("selected-position").textContent=`X ${Math.round(c.x)} / Y ${Math.round(c.y)} / Z ${Math.round(elevationAt(c.x,c.y))}`;}
   }
   function updateObjectList(){
     const list=$("object-list");list.replaceChildren();$("object-count").textContent=`${state.objects.length} 个对象`;
     state.objects.forEach(o=>{const row=document.createElement("div");row.className=`object-entry${selectedIds.has(o.id)?" selected":""}${o.locked?" locked":""}`;
-      row.innerHTML=`<i style="--c:${escapeAttr(o.color||mapTheme.accent)}"></i><b>${escapeHtml(o.name||"未命名")}</b><span>${!visibleObject(o)?"已隐藏":o.groupId?"组合":o.type.toUpperCase()}</span>`;
-      const lock=document.createElement("button");lock.className="object-lock";lock.textContent=o.locked?"解":"锁";lock.title=o.locked?"解锁对象":"锁定对象";lock.addEventListener("click",e=>{e.stopPropagation();o.locked=!o.locked;changedObjects();});row.appendChild(lock);
+      row.innerHTML=`<i style="--c:${escapeAttr(o.color||mapTheme.accent)}"></i><b>${escapeHtml(o.name||"未命名")}</b><span>${!visibleObject(o)?"已隐藏":o.groupId?"组合":objectTypeNames[o.type]||"对象"}</span>`;
+      const lock=document.createElement("button");lock.className="object-lock";lock.type="button";lock.title=o.locked?"解锁对象":"锁定对象";lock.setAttribute("aria-label",`${lock.title}：${o.name||"未命名"}`);lock.setAttribute("aria-pressed",String(o.locked));
+      const lockIcon=document.createElement("img");lockIcon.src=o.locked?"vendor/lucide/lock.svg":"vendor/lucide/lock-open.svg";lockIcon.alt="";lockIcon.width=14;lockIcon.height=14;lock.appendChild(lockIcon);
+      lock.addEventListener("click",e=>{e.stopPropagation();o.locked=!o.locked;changedObjects();});row.appendChild(lock);
       row.addEventListener("click",e=>{setTool("select");const ids=o.groupId?state.objects.filter(p=>p.groupId===o.groupId).map(p=>p.id):[o.id];setSelection(e.shiftKey?[...new Set([...selectedIds,...ids])]:ids);activateTab("object-panel");updateSelectionUI();updateObjectList();scheduleRender();});list.appendChild(row);
     });
   }
   function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]))}function escapeAttr(s){return String(s).replace(/["<>]/g,"")}
 
-  function syncSettingsUI(){ui.name.value=state.settings.name;ui.width.value=state.settings.width;ui.height.value=state.settings.height;ui.min.value=state.settings.minElevation;ui.max.value=state.settings.maxElevation;ui.contour.value=state.settings.contourStep;ui.grid.value=state.settings.gridStep;$("legend-min").textContent=`${state.settings.minElevation}m`;$("legend-max").textContent=`${state.settings.maxElevation}m`;const resolution=$("terrain-resolution");if(resolution)resolution.textContent=`${state.resolutionX} × ${state.resolutionY} px · ${state.cellSize} m/cell`}
+  function syncSettingsUI(){ui.name.value=state.settings.name;ui.width.value=state.settings.width;ui.height.value=state.settings.height;ui.min.value=state.settings.minElevation;ui.max.value=state.settings.maxElevation;ui.contour.value=state.settings.contourStep;ui.grid.value=state.settings.gridStep;$("legend-min").textContent=`${state.settings.minElevation}m`;$("legend-max").textContent=`${state.settings.maxElevation}m`;const resolution=$("terrain-resolution");if(resolution)resolution.textContent=`${state.resolutionX} × ${state.resolutionY} px · ${state.cellSize} m/格`}
   function syncAllUI(){syncSettingsUI();$("land-mode").value=state.settings.landMode||"full";$("map-appearance").checked=state.settings.mapAppearance!==false;document.querySelectorAll("[data-layer]").forEach(input=>input.checked=state.layers?.[input.dataset.layer]!==false);$("snap-grid").checked=Boolean(state.snap);ui.targetElevation.min=state.settings.minElevation;ui.targetElevation.max=state.settings.maxElevation;syncReferenceUI();updateObjectList();updateSelectionUI();updateDraftReadout();scheduleRender()}
 
   $("undo-btn").addEventListener("click",undo);$("redo-btn").addEventListener("click",redo);
   $("new-btn").addEventListener("click",()=>{if(!confirm("新建地图会替换当前内容（可撤销），是否继续？"))return;state=freshState();invalidateTerrain(true);view={zoom:1,panX:0,panY:0};setSelection([]);calibration=null;draft=[];syncAllUI();commitHistory()});
-  $("sample-btn").addEventListener("click",()=>{if((state.hasTerrain||state.objects.length)&&!confirm("示例地形会覆盖当前海拔，是否继续？"))return;generateSampleTerrain();commitHistory();scheduleRender()});
-  function generateSampleTerrain(){const rw=state.resolutionX,rh=state.resolutionY;state.heights=new Float32Array(rw*rh);for(let y=0;y<rh;y++)for(let x=0;x<rw;x++){const nx=x/(rw-1),ny=y/(rh-1);const g=(cx,cy,r,a)=>a*Math.exp(-((nx-cx)**2+(ny-cy)**2)/(2*r*r));let z=18+g(.46,.28,.17,330)+g(.78,.5,.13,210)+g(.23,.68,.16,155)-g(.51,.62,.13,175)+Math.sin(nx*19+ny*7)*8+Math.cos(ny*16)*6;state.heights[y*rw+x]=clamp(z,state.settings.minElevation,state.settings.maxElevation)}state.hasTerrain=true;invalidateTerrain(true)}
   $("save-btn").addEventListener("click",()=>{downloadBlob(new Blob([JSON.stringify(serializable())],{type:"application/json"}),safeFileName(state.settings.name)+".topdown.json");persistDraft();});
   $("load-input").addEventListener("change",event=>{const file=event.target.files[0];if(!file)return;const reader=new FileReader();reader.onload=()=>{try{if((state.hasTerrain||state.objects.length||state.reference)&&!confirm("打开工程会替换当前内容（可撤销），继续？"))return;restore(JSON.parse(reader.result));commitHistory();}catch(error){alert(error.message)}};reader.readAsText(file);event.target.value=""});
-  $("export-btn").addEventListener("click",()=>{if(state.reference?.visible && $("export-reference").checked && !referenceImage){alert("底图正在载入，请稍后导出");return;}const out=document.createElement("canvas"),long=Number($("export-size").value),ratio=state.settings.width/state.settings.height;out.width=Math.round(ratio>=1?long:long*ratio);out.height=Math.round(ratio>=1?long/ratio:long);renderMap(out.getContext("2d"),out.width,out.height,true);out.toBlob(blob=>{if(blob)downloadBlob(blob,safeFileName(state.settings.name)+"_TopDown.png")},"image/png")});
+  $("export-btn").addEventListener("click",()=>{if(state.reference?.visible && $("export-reference").checked && !referenceImage){alert("底图正在载入，请稍后导出");return;}const out=document.createElement("canvas"),long=Number($("export-size").value),ratio=state.settings.width/state.settings.height;out.width=Math.round(ratio>=1?long:long*ratio);out.height=Math.round(ratio>=1?long/ratio:long);renderMap(out.getContext("2d"),out.width,out.height,true);out.toBlob(blob=>{if(blob)downloadBlob(blob,safeFileName(state.settings.name)+"_俯视图.png")},"image/png")});
   $("reference-input").addEventListener("change",async event=>{
     const file=event.target.files[0];event.target.value="";if(!file)return;
     if(!["image/png","image/jpeg","image/webp"].includes(file.type)||file.size>20*1024*1024){alert("请选择 20 MB 以内的 PNG、JPEG 或 WebP 图片");return;}
@@ -879,32 +998,49 @@
   $("reference-opacity").addEventListener("input",()=>$("reference-opacity-out").textContent=`${Math.round(Number($("reference-opacity").value)*100)}%`);
   $("remove-reference").addEventListener("click",()=>{if(!state.reference)return;state.reference=null;calibration=null;syncReferenceUI();commitHistory();scheduleRender();});
   $("calibrate-reference").addEventListener("click",()=>{if(!state.reference)return;setTool("select");state.reference.visible=true;calibration=[];$("draft-readout").textContent="标定：请选择第一点 · Esc 取消";scheduleRender();});
-  function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}function safeFileName(name){return(name||"TopDownMap").replace(/[\\/:*?"<>|]/g,"_")}
+  function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}function safeFileName(name){return(name||"地图").replace(/[\\/:*?"<>|]/g,"_")}
 
   window.addEventListener("keydown",event=>{
     const editing=/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName),mod=event.ctrlKey||event.metaKey,key=event.key.toLowerCase();
     if(mod&&key==="s"){event.preventDefault();document.activeElement.blur();$("save-btn").click();return;}
     if(editing)return;if(event.code==="Space"){spaceHeld=true;event.preventDefault();return;}
+    if(viewMode==="3d"&&!mod&&["w","a","s","d","shift"].includes(key)){event.preventDefault();terrainView.keys.add(key);return;}
     if(mod){
       if(["z","y","d","g","a"].includes(key))event.preventDefault();
       if(key==="z")event.shiftKey?redo():undo();else if(key==="y")redo();else if(key==="d")duplicateSelection();else if(key==="g")$(event.shiftKey?"ungroup-selected":"group-selected").click();else if(key==="a"){setSelection(state.objects.filter(o=>visibleObject(o)&&!o.locked).map(o=>o.id));updateSelectionUI();updateObjectList();scheduleRender();}return;
     }
     if(event.key==="Enter")finishDraft();else if(event.key==="Escape"){draft=[];calibration=null;selectedVertex=null;pointer.building=false;pointer.stroke=null;buildingGroup.classList.remove("menu-open");updateDraftReadout();scheduleRender();}
     else if(event.key==="Delete"||event.key==="Backspace"){event.preventDefault();deleteSelection();}
-    else {const shortcuts={v:"select",h:"pan",b:"elevation",g:"region",r:"route",p:"poi",t:"label",e:"erase",a:"building",d:"road",w:"water",f:"freehand"};if(shortcuts[key])setTool(shortcuts[key]);}
   });
-  window.addEventListener("keyup",event=>{if(event.code==="Space")spaceHeld=false});window.addEventListener("resize",resizeCanvasBacking);
+  window.addEventListener("keyup",event=>{if(event.code==="Space")spaceHeld=false;terrainView?.keys.delete(event.key.toLowerCase());});window.addEventListener("resize",resizeCanvasBacking);
 
-  window.addEventListener("blur",()=>{spaceHeld=false;});
-  window.addEventListener("beforeunload",e=>{if(pendingSave||pointer.changed){e.preventDefault();e.returnValue="";}});
+  window.addEventListener("blur",()=>{spaceHeld=false;terrainView?.keys.clear();});
+  document.addEventListener("focusin",event=>{if(/INPUT|TEXTAREA|SELECT/.test(event.target.tagName))terrainView?.keys.clear();});
+  window.addEventListener("beforeunload",e=>{if(pendingSave||pointer.changed||projectSync?.pending){e.preventDefault();e.returnValue="";}});
   document.addEventListener("visibilitychange",()=>{if(document.hidden&&pendingSave){clearTimeout(saveTimer);persistDraft();}});
   async function start(){
     const shell=document.querySelector(".app-shell");shell.inert=true;
+    let savedMetadata = null, hadDraft = false;
     try{
       const db=await database();const saved=await new Promise((resolve,reject)=>{const request=db.transaction("projects").objectStore("projects").get("current");request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
-      if(saved){restoreSnapshot(saved);saveStatus("已恢复本地工程");}
+      if(saved){restoreSnapshot(saved);savedMetadata=saved._serverSync;hadDraft=true;saveStatus("已恢复本地工程");}
       else {const legacy=localStorage.getItem(STORAGE_KEY);if(legacy){restore(JSON.parse(legacy));queueSave();}else saveStatus("新工程");}
     }catch(_){saveStatus("本地恢复不可用 · 请手动保存",true);}
+    projectSync = window.createProjectSync?.({
+      capture:snapshot, status:saveStatus,
+      busy:()=>pointer.down || pointer.changed || draft.length>0 || !!calibration || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName),
+      persist:()=>persistDraft(true),
+      backup:(saved,key)=>writeDraft(saved,key),
+      apply:(saved,initial=false)=>{
+        const ids=[...selectedIds];restoreSnapshot(saved);
+        setSelection(ids.filter(id=>state.objects.some(o=>o.id===id)));syncAllUI();revision++;
+        if (!initial) {
+          history=history.slice(0,historyIndex+1);history.push(snapshot());if(history.length>MAX_HISTORY)history.shift();
+          historyIndex=history.length-1;updateHistoryButtons();
+        }
+      }
+    });
+    await projectSync?.connect(snapshot(),savedMetadata,hadDraft);
     syncAllUI();history=[snapshot()];historyIndex=0;updateHistoryButtons();setTool("select");shell.inert=false;resizeCanvasBacking();
   }
   start();

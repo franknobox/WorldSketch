@@ -6,3 +6,13 @@
 .DS_Store
 Thumbs.db
 *.log
+
+# Local service dependencies, build output, and private project data.
+/node_modules/
+/dist/
+/.data/
+
+# Local credentials and machine-specific environment settings.
+.env
+.env.*
+!.env.example

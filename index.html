@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Top-Down Map Editor</title>
+  <title>地图编辑器</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <div class="app-shell">
     <header class="app-header">
-      <div class="brand" aria-label="Top-Down Map Editor">
+      <div class="brand" aria-label="地图编辑器">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="m4 6 5-3 6 3 5-3v15l-5 3-6-3-5 3V6Z"/><path d="M9 3v15M15 6v15"/></svg>
         </span>
-        <span class="brand-name">Top-Down Map Editor</span>
+        <span class="brand-name">地图编辑器</span>
       </div>
 
       <div class="document-title">
@@ -38,24 +38,23 @@
         </div>
         <span class="divider"></span>
         <button id="export-btn" class="export-button"><svg viewBox="0 0 24 24"><path d="M12 15V3M8 7l4-4 4 4M5 13v7h14v-7"/></svg><span>导出</span></button>
-        <button id="sample-btn" class="sample-action has-tooltip" data-tooltip="生成示例地形" aria-label="生成示例地形"><svg viewBox="0 0 24 24"><path d="m3 18 5-7 4 4 3-5 6 8H3Z"/><path d="M17 5h.01"/></svg></button>
       </nav>
     </header>
 
     <main class="workspace">
       <aside class="tool-rail" aria-label="绘制工具">
-        <button class="tool active has-tooltip" data-tool="select" data-tooltip="选择 · Shortcut: V" aria-label="选择">
+        <button class="tool active has-tooltip" data-tool="select" data-tooltip="选择" aria-label="选择">
           <svg viewBox="0 0 24 24"><path d="m5 3 13 9-6 1-3 6L5 3Z"/></svg><span>选择</span>
         </button>
-        <button class="tool has-tooltip" data-tool="pan" data-tooltip="平移 · Shortcut: H / Space" aria-label="平移">
+        <button class="tool has-tooltip" data-tool="pan" data-tooltip="平移 · Space" aria-label="平移">
           <svg viewBox="0 0 24 24"><path d="M7 11V7a2 2 0 0 1 4 0v3-5a2 2 0 0 1 4 0v5-3a2 2 0 0 1 4 0v7c0 4-3 7-7 7h-1c-3 0-5-2-6-4l-2-4a2 2 0 0 1 4-2Z"/></svg><span>平移</span>
         </button>
         <span class="tool-divider"></span>
-        <button class="tool has-tooltip" data-tool="elevation" data-tooltip="海拔 · Shortcut: B" aria-label="海拔">
+        <button class="tool has-tooltip" data-tool="elevation" data-tooltip="海拔" aria-label="海拔">
           <svg viewBox="0 0 24 24"><path d="m3 18 6-9 4 5 3-4 5 8H3Z"/><path d="M4 21h16"/></svg><span>海拔</span>
         </button>
         <div class="building-tool-group">
-          <button class="tool" data-tool="building" aria-label="建筑" aria-haspopup="true" aria-controls="building-flyout" title="建筑 · A · 悬停选择形状">
+          <button class="tool" data-tool="building" aria-label="建筑" aria-haspopup="true" aria-controls="building-flyout" title="建筑 · 悬停选择形状">
             <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1"/><path d="M4 10h6V4M14 20v-6h6"/></svg><span>建筑</span><i class="submenu-caret"></i>
           </button>
           <div id="building-flyout" class="building-flyout" role="group" aria-label="建筑形状">
@@ -63,29 +62,27 @@
             <button data-shape="rectangle" class="active"><svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12"/></svg><span>矩形</span></button>
             <button data-shape="ellipse"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="8" ry="7"/></svg><span>圆形 / 椭圆</span></button>
             <button data-shape="l"><svg viewBox="0 0 24 24"><path d="M4 4h6v10h10v6H4Z"/></svg><span>L 形</span></button>
-            <button data-shape="u"><svg viewBox="0 0 24 24"><path d="M4 4h5v11h6V4h5v16H4Z"/></svg><span>U 形</span></button>
-            <button data-shape="t"><svg viewBox="0 0 24 24"><path d="M3 4h18v6h-6v10H9V10H3Z"/></svg><span>T 形</span></button>
             <button data-shape="polygon"><svg viewBox="0 0 24 24"><path d="m4 7 9-4 7 8-4 9H5Z"/></svg><span>自由多边形</span></button>
           </div>
         </div>
-        <button class="tool has-tooltip" data-tool="road" data-tooltip="道路 · D" aria-label="道路"><svg viewBox="0 0 24 24"><path d="M6 21c-4-10 12-8 8-18M12 21c-4-10 12-8 8-18M9 21v-3m3-5 3-2m2-5v-3"/></svg><span>道路</span></button>
-        <button class="tool has-tooltip" data-tool="water" data-tooltip="水体 · W" aria-label="水体"><svg viewBox="0 0 24 24"><path d="M3 8c3-4 5 4 9 0s6 4 9 0M3 14c3-4 5 4 9 0s6 4 9 0M3 20c3-4 5 4 9 0s6 4 9 0"/></svg><span>水体</span></button>
-        <button class="tool has-tooltip" data-tool="freehand" data-tooltip="自由画笔 · F" aria-label="自由画笔"><svg viewBox="0 0 24 24"><path d="m14 5 4-3 4 4-3 4-5-5Zm0 0L5 14l5 5 9-9M5 14l-3 8 8-3"/></svg><span>自由画笔</span></button>
+        <button class="tool has-tooltip" data-tool="road" data-tooltip="道路" aria-label="道路"><svg viewBox="0 0 24 24"><path d="M6 21c-4-10 12-8 8-18M12 21c-4-10 12-8 8-18M9 21v-3m3-5 3-2m2-5v-3"/></svg><span>道路</span></button>
+        <button class="tool has-tooltip" data-tool="water" data-tooltip="水体" aria-label="水体"><svg viewBox="0 0 24 24"><path d="M3 8c3-4 5 4 9 0s6 4 9 0M3 14c3-4 5 4 9 0s6 4 9 0M3 20c3-4 5 4 9 0s6 4 9 0"/></svg><span>水体</span></button>
+        <button class="tool has-tooltip" data-tool="freehand" data-tooltip="自由画笔" aria-label="自由画笔"><svg viewBox="0 0 24 24"><path d="m14 5 4-3 4 4-3 4-5-5Zm0 0L5 14l5 5 9-9M5 14l-3 8 8-3"/></svg><span>自由画笔</span></button>
         <span class="tool-divider"></span>
-        <button class="tool has-tooltip" data-tool="region" data-tooltip="区域 · Shortcut: G" aria-label="区域">
+        <button class="tool has-tooltip" data-tool="region" data-tooltip="区域" aria-label="区域">
           <svg viewBox="0 0 24 24"><path d="m5 5 6-2 8 4 1 9-7 5-9-4 1-12Z"/><circle cx="5" cy="5" r="1"/><circle cx="19" cy="7" r="1"/><circle cx="13" cy="21" r="1"/></svg><span>区域</span>
         </button>
-        <button class="tool has-tooltip" data-tool="route" data-tooltip="动线 · Shortcut: R" aria-label="动线">
+        <button class="tool has-tooltip" data-tool="route" data-tooltip="动线" aria-label="动线">
           <svg viewBox="0 0 24 24"><circle cx="5" cy="18" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 18c7 0 3-12 10-12"/></svg><span>动线</span>
         </button>
-        <button class="tool has-tooltip" data-tool="poi" data-tooltip="POI · Shortcut: P" aria-label="POI">
+        <button class="tool has-tooltip" data-tool="poi" data-tooltip="POI" aria-label="POI">
           <svg viewBox="0 0 24 24"><path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></svg><span>POI</span>
         </button>
-        <button class="tool has-tooltip" data-tool="label" data-tooltip="文字 · Shortcut: T" aria-label="文字">
+        <button class="tool has-tooltip" data-tool="label" data-tooltip="文字" aria-label="文字">
           <svg viewBox="0 0 24 24"><path d="M5 5h14M12 5v14M8 19h8"/></svg><span>文字</span>
         </button>
         <span class="tool-spacer"></span>
-        <button class="tool danger has-tooltip" data-tool="erase" data-tooltip="擦除 · Shortcut: E" aria-label="擦除">
+        <button class="tool danger has-tooltip" data-tool="erase" data-tooltip="擦除" aria-label="擦除">
           <svg viewBox="0 0 24 24"><path d="m4 15 9-10 7 6-8 9H7l-3-5Z"/><path d="m10 20-4-4"/></svg><span>擦除</span>
         </button>
       </aside>
@@ -93,6 +90,10 @@
       <section class="canvas-stage">
         <div id="canvas-wrap" class="canvas-wrap">
           <canvas id="map-canvas" width="1400" height="1400"></canvas>
+          <div class="view-modes" role="group" aria-label="地图视图">
+            <button id="view-2d" aria-pressed="true">2D</button>
+            <button id="view-3d" aria-pressed="false">3D</button>
+          </div>
 
           <div class="canvas-context" aria-live="polite">
             <span id="active-tool-name">选择工具</span>
@@ -116,57 +117,87 @@
         </div>
 
         <div class="statusbar">
-          <span id="coordinate-readout">X 0000 M　Y 0000 M　Z 0 M</span>
+          <span id="coordinate-readout">X 0000 m　Y 0000 m　Z 0 m</span>
           <span id="draft-readout">无正在绘制的对象</span>
           <span id="save-status" role="status">正在恢复工程…</span>
-          <span class="status-right"><span id="status-selection">Selected: —</span><span id="status-zoom">Zoom: 100%</span></span>
+          <span class="status-right"><span id="status-selection">已选：—</span><span id="status-zoom">缩放：100%</span></span>
         </div>
       </section>
 
       <aside class="inspector">
         <div class="inspector-tabs" role="tablist">
-          <button class="tab active" data-tab="map-panel">Map</button>
-          <button class="tab" data-tab="tool-panel">Tools</button>
-          <button class="tab" data-tab="object-panel">Object</button>
+          <button class="tab active" data-tab="map-panel">地图</button>
+          <button class="tab" data-tab="tool-panel">工具</button>
+          <button class="tab" data-tab="object-panel">对象</button>
         </div>
 
         <section id="map-panel" class="panel active">
-          <div class="section-heading"><h2>Map</h2><span>地图设置</span></div>
+          <div class="section-heading"><h2>地图</h2><span>地图设置</span></div>
 
           <div class="property-section">
-            <h3>Dimensions</h3>
-            <label class="property-row"><span>Width</span><span class="unit-input"><input id="map-width" type="number" min="200" max="10000" step="100" value="2000"><em>m</em></span></label>
-            <label class="property-row"><span>Height</span><span class="unit-input"><input id="map-height" type="number" min="200" max="10000" step="100" value="2000"><em>m</em></span></label>
-            <label class="field-stack"><span>尺寸调整方式</span><select id="resize-mode"><option value="bounds">调整边界 · 内容坐标不变</option><option value="scale">整体缩放 · 地形与对象一起缩放</option></select></label>
+            <h3>地图尺寸</h3>
+            <label class="property-row"><span>宽度</span><span class="unit-input"><input id="map-width" type="number" min="200" max="10000" step="100" value="2000"><em>m</em></span></label>
+            <label class="property-row"><span>高度</span><span class="unit-input"><input id="map-height" type="number" min="200" max="10000" step="100" value="2000"><em>m</em></span></label>
+            <label class="property-row"><span>尺寸调整方式</span><select id="resize-mode" class="property-select"><option value="bounds">调整边距</option><option value="scale">整体缩放</option></select></label>
             <button id="resize-map" class="small-action">应用尺寸</button>
-            <p class="section-note">以左上角为原点。缩小边界前会确认；边界外的对象保留。</p>
-            <div class="resolution-readout"><span>Terrain resolution</span><strong id="terrain-resolution">2000 × 2000 px · 1 m/cell</strong></div>
+            <div class="resolution-readout"><span>Terrain 分辨率</span><strong id="terrain-resolution">2000 × 2000 px · 1 m/格</strong></div>
           </div>
 
-          <div class="property-section">
-            <h3>Elevation</h3>
-            <label class="property-row"><span>Minimum</span><span class="unit-input"><input id="elevation-min" type="number" min="-1000" max="0" step="10" value="-100"><em>m</em></span></label>
-            <label class="property-row"><span>Maximum</span><span class="unit-input"><input id="elevation-max" type="number" min="1" max="3000" step="10" value="500"><em>m</em></span></label>
-            <label class="property-row"><span>Contour interval</span><span class="unit-input"><input id="contour-step" type="number" min="5" max="500" step="5" value="50"><em>m</em></span></label>
-          </div>
+          <details class="property-section collapsible-section">
+            <summary>海拔</summary>
+            <label class="property-row"><span>最低海拔</span><span class="unit-input"><input id="elevation-min" type="number" min="-1000" max="0" step="10" value="-100"><em>m</em></span></label>
+            <label class="property-row"><span>最高海拔</span><span class="unit-input"><input id="elevation-max" type="number" min="1" max="3000" step="10" value="500"><em>m</em></span></label>
+            <label class="property-row"><span>等高线间隔</span><span class="unit-input"><input id="contour-step" type="number" min="5" max="500" step="5" value="50"><em>m</em></span></label>
+          </details>
 
-          <div class="property-section">
-            <h3>陆地与海洋</h3>
-            <label class="field-stack"><span>陆地范围</span><select id="land-mode"><option value="full">整幅地图为陆地</option><option value="outline">以绘制的轮廓为陆地</option></select></label>
+          <details class="property-section collapsible-section">
+            <summary>陆地与海洋</summary>
+            <label class="property-row"><span>陆地范围</span><select id="land-mode" class="property-select"><option value="full">整幅地图</option><option value="outline">绘制轮廓</option></select></label>
             <button id="draw-land" class="small-action">绘制陆地轮廓</button>
             <label class="layer-row"><span>地图模式 · 弱化地形色彩</span><input id="map-appearance" type="checkbox" checked><i></i></label>
-            <p class="section-note">逐点绘制岸线，Enter 闭合；可画多个岛屿。轮廓之外显示海洋，海拔仍可独立编辑。</p>
-          </div>
+          </details>
 
           <div class="property-section">
-            <h3>Grid</h3>
-            <label class="property-row"><span>Spacing</span><span class="unit-input"><input id="grid-step" type="number" min="10" max="1000" step="10" value="100"><em>m</em></span></label>
+            <h3>网格</h3>
+            <label class="property-row"><span>间距</span><span class="unit-input"><input id="grid-step" type="number" min="10" max="1000" step="10" value="100"><em>m</em></span></label>
             <label class="layer-row"><span>绘制与移动吸附网格</span><input id="snap-grid" type="checkbox"><i></i></label>
           </div>
 
+          <details class="property-section layers-section collapsible-section">
+            <summary>Layers</summary>
+            <label class="layer-row"><span>建筑</span><input type="checkbox" data-layer="buildings" checked><i></i></label>
+            <label class="layer-row"><span>道路</span><input type="checkbox" data-layer="roads" checked><i></i></label>
+            <label class="layer-row"><span>水体</span><input type="checkbox" data-layer="water" checked><i></i></label>
+            <label class="layer-row"><span>手绘标记</span><input type="checkbox" data-layer="freehand" checked><i></i></label>
+            <label class="layer-row"><span>海拔</span><input type="checkbox" data-layer="terrain" checked><i></i></label>
+            <label class="layer-row"><span>地形阴影</span><input type="checkbox" data-layer="hillshade" checked><i></i></label>
+            <label class="layer-row"><span>等高线</span><input type="checkbox" data-layer="contours" checked><i></i></label>
+            <label class="layer-row"><span>网格</span><input type="checkbox" data-layer="grid" checked><i></i></label>
+            <label class="layer-row"><span>区域</span><input type="checkbox" data-layer="regions" checked><i></i></label>
+            <label class="layer-row"><span>动线</span><input type="checkbox" data-layer="routes" checked><i></i></label>
+            <label class="layer-row"><span>POI</span><input type="checkbox" data-layer="pois" checked><i></i></label>
+            <label class="layer-row"><span>文字</span><input type="checkbox" data-layer="labels" checked><i></i></label>
+          </details>
+
+          <div class="property-section color-scale-section">
+            <h3>海拔色带</h3>
+            <div class="elevation-legend">
+              <div class="gradient"></div>
+              <div class="ticks"><span id="legend-min">−100m</span><span>低地</span><span>平原</span><span>高地</span><span id="legend-max">500m</span></div>
+            </div>
+            <p class="section-note">比例尺随画布缩放自动换算；导出时展示完整地图。</p>
+          </div>
+
+          <details class="property-section collapsible-section">
+            <summary>导出</summary>
+            <label class="property-row"><span>长边像素 · 保持比例</span><select id="export-size" class="property-select"><option value="2400">2400 px</option><option value="4096">4096 px</option><option value="6000">6000 px</option></select></label>
+            <label class="layer-row"><span>显示全部 POI 名称</span><input id="export-labels" type="checkbox" checked><i></i></label>
+            <label class="layer-row"><span>包含参考底图</span><input id="export-reference" type="checkbox"><i></i></label>
+          </details>
+
           <div class="property-section">
-            <h3>参考底图</h3>
-            <label class="button-like small-action" for="reference-input">导入图片</label><input id="reference-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+            <div class="property-heading"><h3>参考地图</h3><label class="button-like small-action" for="reference-input">导入图片</label></div>
+            <input id="reference-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
             <div id="reference-settings" class="hidden">
               <p id="reference-name" class="section-note"></p>
               <label class="layer-row"><span>显示底图</span><input id="reference-visible" type="checkbox" checked><i></i></label>
@@ -178,39 +209,6 @@
               <p class="section-note">底图显示在地形之上；解锁后可在空白处拖动。两点标定期间点击图片上的两个位置，Esc 取消。</p>
             </div>
           </div>
-
-          <div class="property-section">
-            <h3>Export</h3>
-            <label class="field-stack"><span>长边像素 · 自动保持地图比例</span><select id="export-size"><option value="2400">2400 px</option><option value="4096">4096 px</option><option value="6000">6000 px</option></select></label>
-            <label class="layer-row"><span>显示全部 POI 名称</span><input id="export-labels" type="checkbox" checked><i></i></label>
-            <label class="layer-row"><span>包含参考底图</span><input id="export-reference" type="checkbox"><i></i></label>
-            <p class="section-note">按当前图层可见性导出 PNG，附带比例尺与指北针。</p>
-          </div>
-
-          <div class="property-section layers-section">
-            <h3>Layers</h3>
-            <label class="layer-row"><span>建筑</span><input type="checkbox" data-layer="buildings" checked><i></i></label>
-            <label class="layer-row"><span>道路</span><input type="checkbox" data-layer="roads" checked><i></i></label>
-            <label class="layer-row"><span>水体</span><input type="checkbox" data-layer="water" checked><i></i></label>
-            <label class="layer-row"><span>手绘标记</span><input type="checkbox" data-layer="freehand" checked><i></i></label>
-            <label class="layer-row"><span>Elevation</span><input type="checkbox" data-layer="terrain" checked><i></i></label>
-            <label class="layer-row"><span>Terrain shading</span><input type="checkbox" data-layer="hillshade" checked><i></i></label>
-            <label class="layer-row"><span>Contours</span><input type="checkbox" data-layer="contours" checked><i></i></label>
-            <label class="layer-row"><span>Grid</span><input type="checkbox" data-layer="grid" checked><i></i></label>
-            <label class="layer-row"><span>Regions</span><input type="checkbox" data-layer="regions" checked><i></i></label>
-            <label class="layer-row"><span>Routes</span><input type="checkbox" data-layer="routes" checked><i></i></label>
-            <label class="layer-row"><span>POI</span><input type="checkbox" data-layer="pois" checked><i></i></label>
-            <label class="layer-row"><span>Labels</span><input type="checkbox" data-layer="labels" checked><i></i></label>
-          </div>
-
-          <div class="property-section color-scale-section">
-            <h3>Elevation colors</h3>
-            <div class="elevation-legend">
-              <div class="gradient"></div>
-              <div class="ticks"><span id="legend-min">−100m</span><span>低地</span><span>平原</span><span>高地</span><span id="legend-max">500m</span></div>
-            </div>
-            <p class="section-note">比例尺随画布缩放自动换算；导出时展示完整地图。</p>
-          </div>
         </section>
 
         <section id="tool-panel" class="panel">
@@ -218,32 +216,32 @@
 
           <div id="brush-settings" class="tool-settings hidden">
             <div class="property-section">
-              <h3>Brush</h3>
-              <label class="field-stack"><span>Mode</span><select id="brush-mode"><option value="raise">抬高</option><option value="lower">降低</option><option value="flatten">铺平到目标海拔</option><option value="smooth">平滑</option></select></label>
-              <label class="slider-field"><span>Radius <output id="brush-radius-out">140 M</output></span><input id="brush-radius" type="range" min="20" max="500" step="10" value="140"></label>
-              <label class="slider-field"><span>Strength <output id="brush-strength-out">18 M</output></span><input id="brush-strength" type="range" min="1" max="80" step="1" value="18"></label>
-              <label id="target-elevation-row" class="slider-field"><span>Target <output id="target-elevation-out">120 M</output></span><input id="target-elevation" type="range" min="-100" max="500" step="5" value="120"></label>
+              <h3>笔刷</h3>
+              <label class="field-stack"><span>模式</span><select id="brush-mode"><option value="raise">抬高</option><option value="lower">降低</option><option value="flatten">铺平到目标海拔</option><option value="smooth">平滑</option></select></label>
+              <label class="slider-field"><span>半径 <output id="brush-radius-out">140 m</output></span><input id="brush-radius" type="range" min="20" max="500" step="10" value="140"></label>
+              <label class="slider-field"><span>强度 <output id="brush-strength-out">18 m</output></span><input id="brush-strength" type="range" min="1" max="80" step="1" value="18"></label>
+              <label id="target-elevation-row" class="slider-field"><span>目标海拔 <output id="target-elevation-out">120 m</output></span><input id="target-elevation" type="range" min="-100" max="500" step="5" value="120"></label>
             </div>
             <p class="tool-hint">按住左键连续绘制；右键临时反向抬高或降低。等高线会随海拔实时更新。</p>
           </div>
 
           <div id="draw-settings" class="tool-settings hidden">
             <div class="property-section">
-              <h3>New object</h3>
-              <label class="field-stack"><span>Name</span><input id="draw-name" value="未命名对象" maxlength="30"></label>
-              <label class="field-stack color-field"><span>Color</span><input id="draw-color" type="color" value="#657c87"></label>
+              <h3>新建对象</h3>
+              <label class="field-stack"><span>名称</span><input id="draw-name" value="未命名对象" maxlength="30"></label>
+              <label class="field-stack color-field"><span>颜色</span><input id="draw-color" type="color" value="#657c87"></label>
               <div id="building-settings" class="hidden">
-                <label class="field-stack"><span>建筑形状</span><select id="building-shape"><option value="rectangle">矩形</option><option value="ellipse">圆形 / 椭圆</option><option value="l">L 形</option><option value="u">U 形</option><option value="t">T 形</option><option value="polygon">自由多边形</option></select></label>
-                <div class="coordinate-fields"><label>默认宽 / m<input id="building-width" type="number" min="1" max="2000" value="30"></label><label>默认深 / m<input id="building-depth" type="number" min="1" max="2000" value="20"></label></div>
+                <label class="field-stack"><span>建筑形状</span><select id="building-shape"><option value="rectangle">矩形</option><option value="ellipse">圆形 / 椭圆</option><option value="l">L 形</option><option value="polygon">自由多边形</option></select></label>
+                <div class="coordinate-fields"><label>长 X / m<input id="building-width" type="number" min="1" max="2000" value="30"></label><label>宽 Y / m<input id="building-depth" type="number" min="1" max="2000" value="20"></label><label>高 Z / m<input id="building-height" type="number" min="0" max="10000" value="10"></label></div>
                 <label class="field-stack"><span>旋转 / °</span><input id="building-angle" type="number" min="-360" max="360" value="0"></label>
               </div>
               <label id="water-kind-row" class="field-stack hidden"><span>水体类型</span><select id="water-kind"><option value="river">河流 · 沿线绘制</option><option value="lake">湖泊 · 闭合轮廓</option></select></label>
               <label id="feature-width-row" class="field-stack hidden"><span id="feature-width-label">宽度 / m</span><input id="feature-width" type="number" min="0.2" max="500" step="0.5" value="8"></label>
               <label id="feature-smooth-row" class="layer-row hidden"><span>平滑曲线</span><input id="feature-smooth" type="checkbox" checked><i></i></label>
               <label id="feature-opacity-row" class="slider-field hidden"><span>标记透明度</span><input id="feature-opacity" type="range" min="0.1" max="1" step="0.05" value="1"></label>
-              <label id="route-style-row" class="field-stack"><span>Route type</span><select id="route-style"><option value="main">主体验动线</option><option value="branch">可选探索线</option><option value="risk">高风险捷径</option></select></label>
-              <label id="poi-tier-row" class="field-stack"><span>POI level</span><select id="poi-tier"><option value="1">一级核心 POI</option><option value="2">二级功能 POI</option><option value="3">三级探索点</option></select></label>
-              <label class="field-stack"><span>Description</span><textarea id="draw-description" rows="4" placeholder="说明区域或 POI 的设计目的"></textarea></label>
+              <label id="route-style-row" class="field-stack"><span>动线类型</span><select id="route-style"><option value="main">主体验动线</option><option value="branch">可选探索线</option><option value="risk">高风险捷径</option></select></label>
+              <label id="poi-tier-row" class="field-stack"><span>POI 等级</span><select id="poi-tier"><option value="1">一级核心 POI</option><option value="2">二级功能 POI</option><option value="3">三级探索点</option></select></label>
+              <label class="field-stack"><span>说明</span><textarea id="draw-description" rows="4" placeholder="说明区域或 POI 的设计目的"></textarea></label>
             </div>
             <p id="draw-help" class="tool-hint">逐点单击绘制，按 Enter 或双击完成；Esc 取消。</p>
           </div>
@@ -254,7 +252,7 @@
         </section>
 
         <section id="object-panel" class="panel">
-          <div class="section-heading"><h2>Object</h2><span>对象属性</span></div>
+          <div class="section-heading"><h2>对象</h2><span>对象属性</span></div>
           <div id="no-selection" class="no-selection">
             <svg viewBox="0 0 24 24"><path d="m5 3 13 9-6 1-3 6L5 3Z"/></svg>
             <span>尚未选择对象</span><small>在地图中选择区域、动线、POI 或文字</small>
@@ -263,35 +261,40 @@
           <div id="selection-form" class="selection-form hidden">
             <div class="property-section">
               <h3 id="selection-count">选中对象</h3>
-              <div class="inline-actions"><button id="duplicate-selected" class="small-action">复制</button><button id="lock-selected" class="small-action">锁定</button><button id="group-selected" class="small-action">组合</button><button id="ungroup-selected" class="small-action">解组</button></div>
-              <div class="coordinate-fields"><label>X / m<input id="position-x" type="number" step="1"></label><label>Y / m<input id="position-y" type="number" step="1"></label></div>
+              <div class="inline-actions object-actions"><button id="duplicate-selected" class="small-action">复制</button><button id="lock-selected" class="small-action">锁定</button><button id="group-selected" class="small-action">组合</button><button id="ungroup-selected" class="small-action">解组</button><button id="delete-selected" class="delete-button"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/></svg>删除</button></div>
               <p id="vertex-help" class="section-note">Shift 点选或空白处框选。Ctrl D 复制，Ctrl G 组合。区域与路线：拖动顶点，Alt 点击线段插点，选中顶点后 Delete 删点。</p>
             </div>
             <div class="property-section">
-              <h3>Properties</h3>
-              <label class="field-stack"><span>Name</span><input id="selected-name" maxlength="40"></label>
-              <label class="field-stack color-field"><span>Color</span><input id="selected-color" type="color"></label>
-              <div id="selected-building" class="hidden"><div class="coordinate-fields"><label>宽 / m<input id="selected-building-width" type="number" min="1" max="10000"></label><label>深 / m<input id="selected-building-depth" type="number" min="1" max="10000"></label></div><label class="field-stack"><span>旋转 / °</span><input id="selected-building-angle" type="number" min="-360" max="360"></label></div>
+              <h3>属性</h3>
+              <label class="field-stack"><span>名称</span><input id="selected-name" maxlength="40"></label>
+              <div class="coordinate-fields"><label>X / m<input id="position-x" type="number" step="1"></label><label>Y / m<input id="position-y" type="number" step="1"></label></div>
+              <label class="field-stack color-field"><span>颜色</span><input id="selected-color" type="color"></label>
+              <div id="selected-building" class="hidden"><div class="coordinate-fields"><label>长 X / m<input id="selected-building-width" type="number" min="1" max="10000"></label><label>宽 Y / m<input id="selected-building-depth" type="number" min="1" max="10000"></label><label>高 Z / m<input id="selected-building-height" type="number" min="0" max="10000" step="1"></label></div><label class="field-stack"><span>旋转 / °</span><input id="selected-building-angle" type="number" min="-360" max="360"></label></div>
               <label id="selected-width-row" class="field-stack hidden"><span>宽度 / m</span><input id="selected-width" type="number" min="0.2" max="500" step="0.5"></label>
               <label id="selected-smooth-row" class="layer-row hidden"><span>平滑曲线</span><input id="selected-smooth" type="checkbox"><i></i></label>
-              <label id="selected-opacity-row" class="slider-field hidden"><span>标记透明度</span><input id="selected-opacity" type="range" min="0.1" max="1" step="0.05"></label>
-              <label id="selected-tier-row" class="field-stack"><span>POI level</span><select id="selected-tier"><option value="1">一级</option><option value="2">二级</option><option value="3">三级</option></select></label>
-              <label id="selected-style-row" class="field-stack"><span>Route type</span><select id="selected-style"><option value="main">主体验动线</option><option value="branch">可选探索线</option><option value="risk">高风险捷径</option></select></label>
-              <label class="field-stack"><span>Description</span><textarea id="selected-description" rows="5"></textarea></label>
-              <div class="selection-meta"><span id="selected-type">TYPE</span><span id="selected-position">X 0 / Y 0</span></div>
-              <button id="delete-selected" class="delete-button"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/></svg>删除所选对象</button>
+              <label id="selected-opacity-row" class="slider-field hidden"><span>透明度</span><input id="selected-opacity" type="range" min="0.1" max="1" step="0.05"></label>
+              <label id="selected-tier-row" class="field-stack"><span>POI 等级</span><select id="selected-tier"><option value="1">一级</option><option value="2">二级</option><option value="3">三级</option></select></label>
+              <label id="selected-style-row" class="field-stack"><span>动线类型</span><select id="selected-style"><option value="main">主体验动线</option><option value="branch">可选探索线</option><option value="risk">高风险捷径</option></select></label>
+              <label class="field-stack"><span>说明</span><textarea id="selected-description" rows="2"></textarea></label>
+              <div class="selection-meta"><span id="selected-type">类型</span><span id="selected-position">X 0 / Y 0</span></div>
             </div>
           </div>
 
           <div class="property-section object-list-section">
-            <h3>Objects <span id="object-count">0 个对象</span></h3>
+            <h3>对象列表 <span id="object-count">0 个对象</span></h3>
             <div id="object-list" class="object-list"></div>
           </div>
         </section>
       </aside>
     </main>
   </div>
+  <script src="vendor/three.min.js"></script>
+  <script src="vendor/three-mesh-bvh.js"></script>
+  <script src="terrain-view.js"></script>
   <script src="map-shapes.js"></script>
+  <script src="water-surface.js"></script>
+  <script src="shared/project-protocol.cjs"></script>
+  <script src="project-sync.js"></script>
   <script src="script.js"></script>
 </body>
 </html>
