@@ -52,3 +52,15 @@ test('coast cache and full-land mode retain their behavior',()=>{
   state.settings.landMode='full';view.updateCoast(state,()=>false);
   assert.equal(view.coastWeightAt(0,500),1);
 });
+
+test('changing coast distance refreshes the cached transition',()=>{
+  const {view,state}=setup();
+  const settings=state.settings as typeof state.settings&{coastTransition?:number};
+  view.updateCoast(state,(x:number)=>x>=100);const initial=view.coastWeightAt(140,500);
+  settings.coastTransition=120;
+  assert.equal(view.updateCoast(state,(x:number)=>x>=100),true);
+  assert.equal(view.coastWidth,120);assert.ok(view.coastWeightAt(140,500)<initial);
+  assert.equal(view.updateCoast(state,(x:number)=>x>=100),false);
+  settings.coastTransition=20;view.updateCoast(state,(x:number)=>x>=100);
+  assert.equal(view.coastWidth,20);assert.equal(view.coastWeightAt(140,500),1);
+});

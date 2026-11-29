@@ -53,10 +53,21 @@ test('save, incremental edit, concurrent revision guards, immutable blobs, resta
 
 test('invalid requests never overwrite a valid revision',async t=>{
   const {store,commit}=await setup(t);await commit(0,{replace:protocol.encode(project())});
-  for(const delta of [null, {terrain:[null]}, {terrain:[{x:1,y:0,width:128,height:128,data:''}]}, {objects:{upsert:[null]}}, {settings:{width:201}}, {settings:{unknown:5}}, {objects:{upsert:[{id:1,type:'poi',points:[]}]}}, {replace:{}}]) {
+  for(const delta of [null, {terrain:[null]}, {terrain:[{x:1,y:0,width:128,height:128,data:''}]}, {objects:{upsert:[null]}}, {settings:{width:201}}, {settings:{unknown:5}}, {settings:{coastTransition:0}}, {settings:{coastTransition:1001}}, {settings:{coastTransition:'50'}}, {objects:{upsert:[{id:1,type:'poi',points:[]}]}}, {replace:{}}]) {
     const result=await commit(1,delta);
     assert.equal(result.statusCode,400,result.body);assert.equal(store.revision,1);
   }
+});
+
+test('coast distance syncs, exports and survives restart with legacy projects',async t=>{
+  const {store,dir,send,commit}=await setup(t);
+  assert.equal((await commit(0,{replace:protocol.encode(project())})).statusCode,200);
+  assert.equal((await commit(1,{settings:{coastTransition:120}})).statusCode,200);
+  assert.equal(store.project!.settings.coastTransition,120);
+  assert.equal((await send('GET','/api/project/export')).json().settings.coastTransition,120);
+  const changes=(await send('GET','/api/project/changes?since=1')).json();assert.equal(changes.changes[0].delta.settings.coastTransition,120);
+  await store.close();const reopened=await new ProjectStore(dir).open();
+  try{assert.equal(reopened.project!.settings.coastTransition,120);}finally{await reopened.close();}
 });
 
 test('same-origin authorization and static file boundary',async t=>{
@@ -101,4 +112,17 @@ test('reference images are separate resources and corruption is not silently res
   await store.close();await fs.writeFile(path.join(dir,'blobs',manifest.referenceBlob+'.blob'),'corrupt');
   await assert.rejects(()=>new ProjectStore(dir).open(),/校验失败/);
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir,'HEAD.json'),'utf8')),head);
+});
+
+test('metadata saves reuse the reference blob and never copy its source into manifests',async t=>{
+  const {store,dir,commit}=await setup(t),p=project();
+  p.reference={src:'data:image/png;base64,aGVsbG8=',x:0,y:0,width:200,height:100,opacity:.5};
+  await commit(0,{replace:protocol.encode(p)});
+  const readManifest=async()=>{const head=JSON.parse(await fs.readFile(path.join(dir,'HEAD.json'),'utf8'));return JSON.parse(await fs.readFile(path.join(dir,'history',head.file),'utf8'));};
+  const initial=await readManifest(),blobs=await fs.readdir(path.join(dir,'blobs'));
+  await commit(1,{settings:{name:'renamed'}});
+  const saved=await readManifest();assert.equal(saved.referenceBlob,initial.referenceBlob);assert.equal(saved.metadata.reference.src,undefined);
+  assert.deepEqual(await fs.readdir(path.join(dir,'blobs')),blobs);assert.equal(store.project!.reference!.src,p.reference.src);
+  await store.close();const reopened=await new ProjectStore(dir).open();
+  try{assert.deepEqual(reopened.project!.reference,p.reference);}finally{await reopened.close();}
 });

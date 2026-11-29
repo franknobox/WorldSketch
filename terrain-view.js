@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   class TerrainView {
-    constructor(wrap, surface) {
+    constructor(wrap, surface, onUpdate) {
       const T = window.THREE;
       if (!T) throw new Error("Three.js 未能载入");
       this.renderer = new T.WebGLRenderer({antialias:true, preserveDrawingBuffer:true});
@@ -38,6 +38,7 @@
       this.active = false;
       this.frame = 0;
       this.lastTime = 0;
+      this.onUpdate = onUpdate;this.updatePending = false;this.drawPending = false;
       this.renderer.domElement.hidden = true;
     }
     resize() {
@@ -47,113 +48,64 @@
       this.camera.aspect = w/h;
       this.camera.updateProjectionMatrix();
     }
-    update(state, heightAt, isLand, bounds = null, surfaceHeight = (x,z,h)=>h) {
-      const T = window.THREE, {width,height} = state.settings;
-      const span = Math.max(width,height);
-      const nx = Math.max(2,Math.round(224*width/span)), nz = Math.max(2,Math.round(224*height/span));
-      if (!this.mesh || this.width!==width || this.height!==height) {
-        if(this.mesh){this.scene.remove(this.mesh);this.mesh.geometry.dispose();}
-        const geometry = new T.PlaneGeometry(width,height,nx,nz);
-        geometry.rotateX(-Math.PI/2);
-        geometry.translate(width/2,0,height/2);
-        this.mesh = new T.Mesh(geometry,this.material);
+    update(state, heightAt, bounds = null) {
+      const {width,height}=state.settings,span=Math.max(width,height);
+      const resized=this.width!==width||this.height!==height;
+      this.width=width;this.height=height;this.span=span;this.nx=Math.max(2,Math.round(224*width/span));this.nz=Math.max(2,Math.round(224*height/span));
+      this.heightAt=heightAt;
+      this.terrainState=state;
+      if(resized){
+        this.sun.position.set(width/2+span,span*1.4,height/2-span);this.sun.target.position.set(width/2,0,height/2);
+        Object.assign(this.sun.shadow.camera,{left:-span,right:span,top:span,bottom:-span,near:1,far:span*5});this.sun.shadow.camera.updateProjectionMatrix();
+      }
+      if(!this.mesh||resized||(!bounds&&!this.interacting)){this.rebuildTerrain();return;}
+      this.updateVertices(bounds);
+      this.topologyDirty=true;this.scheduleRefinement();
+    }
+    rebuildTerrain(){
+      const result=window.buildTerrainGeometry(this.terrainState,(x,z)=>this.heightAt(x,z));
+      const geometry=result.geometry;
+      if(window.MeshBVHLib)geometry.boundsTree=new MeshBVHLib.MeshBVH(geometry);
+      if(!this.mesh){
+        this.mesh=new THREE.Mesh(geometry,this.material);
         if(window.MeshBVHLib)this.mesh.raycast=MeshBVHLib.acceleratedRaycast;
-        this.mesh.castShadow = this.mesh.receiveShadow = true;
-        this.scene.add(this.mesh);
-        this.width=width;this.height=height;this.nx=nx;this.nz=nz;bounds=null;
-        this.span=span;
-        this.sun.position.set(width/2+span,span*1.4,height/2-span);
-        this.sun.target.position.set(width/2,0,height/2);
-        Object.assign(this.sun.shadow.camera,{left:-span,right:span,top:span,bottom:-span,near:1,far:span*5});
-        this.sun.shadow.camera.updateProjectionMatrix();
-      }
-      if(this.updateCoast(state,isLand))bounds=null;
-      this.heightAt=(x,z)=>surfaceHeight(x,z,heightAt(x,z)*this.coastWeightAt(x,z));
-      const positions=this.mesh.geometry.attributes.position;
-      const normals=this.mesh.geometry.attributes.normal, columns=this.nx+1;
-      const x0=bounds?Math.max(0,Math.floor(bounds.x0/width*this.nx)-1):0;
-      const x1=bounds?Math.min(this.nx,Math.ceil(bounds.x1/width*this.nx)+1):this.nx;
-      const z0=bounds?Math.max(0,Math.floor(bounds.y0/height*this.nz)-1):0;
-      const z1=bounds?Math.min(this.nz,Math.ceil(bounds.y1/height*this.nz)+1):this.nz;
-      const tree=this.mesh.geometry.boundsTree,refitNodes=tree&&bounds?new Set():null;
-      if(refitNodes){
-        const minX=Math.max(0,x0-1)*width/this.nx,maxX=Math.min(this.nx,x1+1)*width/this.nx;
-        const minZ=Math.max(0,z0-1)*height/this.nz,maxZ=Math.min(this.nz,z1+1)*height/this.nz;
-        tree.shapecast({intersectsBounds:(box,isLeaf,score,depth,nodeIndex)=>{
-          const hit=box.max.x>=minX&&box.min.x<=maxX&&box.max.z>=minZ&&box.min.z<=maxZ;
-          if(hit)refitNodes.add(nodeIndex);return hit;
-        },intersectsRange:()=>false});
-      }
-      for(let z=z0;z<=z1;z++)for(let x=x0;x<=x1;x++) {
-        const i=z*columns+x,wx=positions.getX(i),wz=positions.getZ(i);
-        positions.setY(i,this.heightAt(wx,wz));
-      }
-      // Heightfield gradients avoid rebuilding normals for every triangle on each dab.
-      const ax=Math.max(0,x0-1),bx=Math.min(this.nx,x1+1),az=Math.max(0,z0-1),bz=Math.min(this.nz,z1+1);
-      for(let z=az;z<=bz;z++)for(let x=ax;x<=bx;x++) {
-        const left=Math.max(0,x-1),right=Math.min(this.nx,x+1),up=Math.max(0,z-1),down=Math.min(this.nz,z+1);
-        const gx=(positions.getY(z*columns+right)-positions.getY(z*columns+left))/((right-left)*width/this.nx);
-        const gz=(positions.getY(down*columns+x)-positions.getY(up*columns+x))/((down-up)*height/this.nz);
-        const inv=1/Math.hypot(gx,1,gz);normals.setXYZ(z*columns+x,-gx*inv,inv,-gz*inv);
-      }
-      positions.clearUpdateRanges();positions.addUpdateRange((z0*columns+x0)*3,((z1-z0)*columns+x1-x0+1)*3);
-      normals.clearUpdateRanges();normals.addUpdateRange((az*columns+ax)*3,((bz-az)*columns+bx-ax+1)*3);
-      positions.needsUpdate=true;
-      normals.needsUpdate=true;
-      const geometry=this.mesh.geometry;
-      if(!bounds)geometry.computeBoundingBox();
-      else for(let z=z0;z<=z1;z++)for(let x=x0;x<=x1;x++){
-        const y=positions.getY(z*columns+x);
-        geometry.boundingBox.min.y=Math.min(geometry.boundingBox.min.y,y);
-        geometry.boundingBox.max.y=Math.max(geometry.boundingBox.max.y,y);
-      }
-      if(!geometry.boundingSphere)geometry.boundingSphere=new T.Sphere();
-      geometry.boundingBox.getCenter(geometry.boundingSphere.center);
-      geometry.boundingSphere.radius=geometry.boundingBox.min.distanceTo(geometry.boundingBox.max)/2;
-      if(window.MeshBVHLib){
-        if(geometry.boundsTree){if(!refitNodes||refitNodes.size)geometry.boundsTree.refit(refitNodes);}
-        else geometry.boundsTree=new MeshBVHLib.MeshBVH(geometry);
-      }
-      this.shadowDirty=true;
+        this.mesh.castShadow=this.mesh.receiveShadow=true;this.scene.add(this.mesh);
+      }else{this.mesh.geometry.dispose();this.mesh.geometry=geometry;}
+      this.vertexBuckets=result.buckets;this.normalAt=result.normalAt;this.topologyDirty=false;this.shadowDirty=true;
     }
-    updateCoast(state,isLand) {
-      const outline=state.settings.landMode==="outline";
-      const key=`${this.width}:${this.height}:`+(outline?JSON.stringify(state.objects.filter(o=>o.type==="land").map(o=>o.points)):"full");
-      if(this.coastKey===key)return false;
-      this.coastKey=key;this.coastWeights=null;
-      if(!outline)return true;
-      const columns=this.nx+1,count=columns*(this.nz+1),distance=new Float32Array(count);
-      const dx=this.width/this.nx,dz=this.height/this.nz,diagonal=Math.hypot(dx,dz);
-      // Use world units so resizing the map does not widen the shore transition.
-      this.coastWidth=50;
-      for(let z=0;z<=this.nz;z++)for(let x=0;x<=this.nx;x++){
-        distance[z*columns+x]=isLand(x*dx,z*dz)?Math.min(x*dx,(this.nx-x)*dx,z*dz,(this.nz-z)*dz):0;
-      }
-      // Distance to the union's ocean cells keeps overlapping islands free of internal seams.
-      for(let z=0;z<=this.nz;z++)for(let x=0;x<=this.nx;x++){
-        const i=z*columns+x;let d=distance[i];
-        if(x)d=Math.min(d,distance[i-1]+dx);
-        if(z){d=Math.min(d,distance[i-columns]+dz);if(x)d=Math.min(d,distance[i-columns-1]+diagonal);if(x<this.nx)d=Math.min(d,distance[i-columns+1]+diagonal);}
-        distance[i]=d;
-      }
-      for(let z=this.nz;z>=0;z--)for(let x=this.nx;x>=0;x--){
-        const i=z*columns+x;let d=distance[i];
-        if(x<this.nx)d=Math.min(d,distance[i+1]+dx);
-        if(z<this.nz){d=Math.min(d,distance[i+columns]+dz);if(x)d=Math.min(d,distance[i+columns-1]+diagonal);if(x<this.nx)d=Math.min(d,distance[i+columns+1]+diagonal);}
-        distance[i]=d;
-      }
-      this.coastWeights=new Float32Array(count);
-      for(let i=0;i<count;i++){
-        const t=THREE.MathUtils.clamp((distance[i]-Math.min(dx,dz))/this.coastWidth,0,1);
-        this.coastWeights[i]=t*t*t*(t*(t*6-15)+10);
-      }
-      return true;
+    scheduleRefinement(){
+      if(this.refineTimer)return;
+      this.refineTimer=setTimeout(()=>{
+        this.refineTimer=null;
+        if(!this.active||!this.topologyDirty)return;
+        if(this.interacting){this.scheduleRefinement();return;}
+        this.rebuildTerrain();this.requestUpdate();
+      },180);
     }
-    coastWeightAt(x,z) {
-      if(!this.coastWeights)return 1;
-      const gx=THREE.MathUtils.clamp(x/this.width*this.nx,0,this.nx),gz=THREE.MathUtils.clamp(z/this.height*this.nz,0,this.nz);
-      const x0=Math.floor(gx),z0=Math.floor(gz),x1=Math.min(this.nx,x0+1),z1=Math.min(this.nz,z0+1),fx=gx-x0,fz=gz-z0,c=this.nx+1,w=this.coastWeights;
-      return (w[z0*c+x0]*(1-fx)+w[z0*c+x1]*fx)*(1-fz)+(w[z1*c+x0]*(1-fx)+w[z1*c+x1]*fx)*fz;
+    updateVertices(bounds){
+      const geometry=this.mesh.geometry,positions=geometry.attributes.position,normals=geometry.attributes.normal;
+      const pad=geometry.userData.detail.spacing*2;
+      const b=bounds?{x0:bounds.x0-pad,y0:bounds.y0-pad,x1:bounds.x1+pad,y1:bounds.y1+pad}:{x0:0,y0:0,x1:this.width,y1:this.height};
+      const x0=Math.max(0,Math.floor(b.x0/this.width*64)),x1=Math.min(63,Math.floor(b.x1/this.width*64));
+      const z0=Math.max(0,Math.floor(b.y0/this.height*64)),z1=Math.min(63,Math.floor(b.y1/this.height*64));
+      let first=Infinity,last=-1;
+      const tree=geometry.boundsTree,nodes=tree&&bounds?new Set():null;
+      if(nodes)tree.shapecast({intersectsBounds:(box,isLeaf,score,depth,index)=>{
+        const hit=box.max.x>=b.x0&&box.min.x<=b.x1&&box.max.z>=b.y0&&box.min.z<=b.y1;if(hit)nodes.add(index);return hit;
+      },intersectsRange:()=>false});
+      for(let z=z0;z<=z1;z++)for(let x=x0;x<=x1;x++)for(const id of this.vertexBuckets[z*64+x]){
+        const wx=positions.getX(id),wz=positions.getZ(id);
+        if(wx<b.x0||wx>b.x1||wz<b.y0||wz>b.y1)continue;
+        const y=this.heightAt(wx,wz),normal=this.normalAt(wx,wz);
+        positions.setY(id,y);normals.setXYZ(id,...normal);geometry.boundingBox.min.y=Math.min(geometry.boundingBox.min.y,y);geometry.boundingBox.max.y=Math.max(geometry.boundingBox.max.y,y);
+        first=Math.min(first,id);last=Math.max(last,id);
+      }
+      if(last>=0){
+        for(const attribute of [positions,normals]){attribute.clearUpdateRanges();attribute.addUpdateRange(first*3,(last-first+1)*3);attribute.needsUpdate=true;}
+        geometry.boundingBox.getCenter(geometry.boundingSphere.center);geometry.boundingSphere.radius=geometry.boundingBox.min.distanceTo(geometry.boundingBox.max)/2;
+        if(tree&&(!nodes||nodes.size))tree.refit(nodes);
+        this.shadowDirty=true;
+      }
     }
     syncBuildings(state,visible,selected) {
       const items=state.objects.filter(o=>o.type==="building"&&o.buildingHeight>0),ids=new Set(items.map(o=>o.id));
@@ -195,19 +147,33 @@
       this.draw();
     }
     setOverlay(points, cursor, radius, selected = []) {
-      while(this.overlay.children.length){const line=this.overlay.children[0];this.overlay.remove(line);line.geometry.dispose();}
-      const add=path=>{
-        const geometry=new THREE.BufferGeometry().setFromPoints(path.map(p=>new THREE.Vector3(p.x,this.heightAt(p.x,p.y)+1,p.y)));
-        const line=new THREE.Line(geometry,this.overlayMaterial);line.renderOrder=5;this.overlay.add(line);
+      let used=0;
+      const add=(count,pointAt)=>{
+        let line=this.overlay.children[used];
+        if(!line){line=new THREE.Line(new THREE.BufferGeometry(),this.overlayMaterial);line.renderOrder=5;line.frustumCulled=false;this.overlay.add(line);}
+        let positions=line.geometry.getAttribute('position');
+        if(!positions||positions.count<count){
+          const capacity=Math.max(65,2**Math.ceil(Math.log2(count)));
+          line.geometry.dispose();line.geometry=new THREE.BufferGeometry();
+          positions=new THREE.BufferAttribute(new Float32Array(capacity*3),3).setUsage(THREE.DynamicDrawUsage);line.geometry.setAttribute('position',positions);
+        }
+        for(let i=0;i<count;i++){const p=pointAt(i);positions.setXYZ(i,p.x,this.heightAt(p.x,p.y)+1,p.y);}
+        positions.clearUpdateRanges();positions.addUpdateRange(0,count*3);positions.needsUpdate=true;
+        line.geometry.setDrawRange(0,count);line.visible=true;used++;
       };
-      if(points.length>1)add(points);
-      selected.forEach(object=>{if(object.points.length>1)add(window.MapShapes.isClosed(object)?[...object.points,object.points[0]]:object.points);});
-      if(cursor&&Number.isFinite(cursor.x)&&radius)add(Array.from({length:65},(_,i)=>({x:cursor.x+Math.cos(i*Math.PI/32)*radius,y:cursor.y+Math.sin(i*Math.PI/32)*radius})));
+      if(points.length>1)add(points.length,i=>points[i]);
+      selected.forEach(object=>{if(object.points.length>1)add(object.points.length+(window.MapShapes.isClosed(object)?1:0),i=>object.points[i%object.points.length]);});
+      if(cursor&&Number.isFinite(cursor.x)&&radius)add(65,i=>({x:cursor.x+Math.cos(i*Math.PI/32)*radius,y:cursor.y+Math.sin(i*Math.PI/32)*radius}));
+      // Keep a small reusable pool; deselecting a large group releases excess buffers.
+      for(let i=used;i<Math.min(this.overlay.children.length,used+4);i++)this.overlay.children[i].visible=false;
+      while(this.overlay.children.length>used+4){const line=this.overlay.children[this.overlay.children.length-1];this.overlay.remove(line);line.geometry.dispose();}
     }
     pick(point, width, height, includeBuildings = false) {
       this.camera.updateMatrixWorld();this.mesh.updateMatrixWorld();
       this.raycaster.setFromCamera(new THREE.Vector2(point.x/width*2-1,1-point.y/height*2),this.camera);
       let hit=this.raycaster.intersectObject(this.mesh)[0];
+      // A ray exactly on a shared edge can miss both faces through rounding.
+      if(!hit){this.raycaster.setFromCamera(new THREE.Vector2(point.x/width*2-1+1e-7,1-point.y/height*2+1e-7),this.camera);hit=this.raycaster.intersectObject(this.mesh)[0];}
       if(includeBuildings&&this.buildings.visible){
         this.buildings.updateMatrixWorld(true);
         const buildingHits=this.raycaster.intersectObjects([...this.buildingMeshes.values()],false);
@@ -235,8 +201,9 @@
     setActive(value) {
       this.active=value;this.renderer.domElement.hidden=!value;this.keys.clear();
       cancelAnimationFrame(this.frame);this.lastTime=0;
-      if(value){this.resize();this.animate(0);}
+      if(value){this.resize();this.draw();if(this.topologyDirty)this.scheduleRefinement();this.frame=requestAnimationFrame(t=>this.animate(t));}
     }
+    requestUpdate(){this.updatePending=true;this.draw();}
     animate(time) {
       if(!this.active)return;
       const dt=this.lastTime?Math.min(.05,(time-this.lastTime)/1000):0;this.lastTime=time;
@@ -251,9 +218,12 @@
         this.camera.position.addScaledVector(delta.normalize(),this.span*.4*dt*(this.keys.has("shift")?3:1));
         this.draw();
       }
+      if(this.updatePending){this.updatePending=false;this.onUpdate?.();}
+      if(this.drawPending){this.drawPending=false;this.renderFrame();}
       this.frame=requestAnimationFrame(t=>this.animate(t));
     }
-    draw(){
+    draw(){this.drawPending=true;}
+    renderFrame(){
       const now=performance.now();
       if(this.shadowDirty&&(!this.interacting||now-this.lastShadowTime>=120)){
         this.renderer.shadowMap.needsUpdate=true;this.shadowDirty=false;this.lastShadowTime=now;

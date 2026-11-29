@@ -9,7 +9,7 @@ import {ProjectStore} from './store.js';
 export interface AppOptions {root:string;dataRoot:string;logger?:boolean;historyLimit?:number}
 export async function createApp(options:AppOptions){
   const store=await new ProjectStore(path.resolve(options.dataRoot),options.historyLimit).open();
-  const app=Fastify({logger:options.logger??false,bodyLimit:128*1024*1024,requestTimeout:30000});
+  const app=Fastify({logger:options.logger??false,bodyLimit:protocol.limits.projectBytes,requestTimeout:30000});
   const token=randomBytes(32).toString('hex'),clients=new Set<ServerResponse>();
   const authorized=(value:unknown)=>typeof value==='string'&&Buffer.byteLength(value)===token.length&&timingSafeEqual(Buffer.from(value),Buffer.from(token));
   app.addHook('onRequest',async(request,reply)=>{
@@ -72,7 +72,7 @@ export async function createApp(options:AppOptions){
   store.on('warning',message=>app.log.warn(message));
   app.addHook('preClose',async()=>{for(const client of clients)client.end();clients.clear();});
   app.addHook('onClose',async()=>{await store.close();});
-  const publicFiles=new Set(['index.html','styles.css','script.js','terrain-view.js','map-shapes.js','water-surface.js','project-sync.js','shared/project-protocol.cjs']);
+  const publicFiles=new Set(['index.html','styles.css','script.js','terrain-view.js','adaptive-terrain.js','map-shapes.js','water-surface.js','coast-terrain.js','project-sync.js','editor-storage.js','shared/project-protocol.cjs']);
   const mime:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8','.cjs':'application/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.txt':'text/plain; charset=utf-8'};
   async function serve(relative:string,reply:FastifyReply){
     if(!publicFiles.has(relative)&&!/^vendor\/[A-Za-z0-9_./-]+$/.test(relative))throw new ApiError(404,'文件不存在');

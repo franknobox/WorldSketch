@@ -2,7 +2,7 @@ import rawProtocol from '../shared/project-protocol.cjs';
 
 export interface Settings extends Record<string, unknown> {
   name: string; width: number; height: number; minElevation: number; maxElevation: number;
-  contourStep: number; gridStep: number; landMode?: string; mapAppearance?: boolean;
+  contourStep: number; gridStep: number; landMode?: string; mapAppearance?: boolean; coastTransition?:number;coastConstraint?:boolean;
 }
 export interface MapObject extends Record<string, unknown> {
   id: number; type: string; points: {x:number;y:number}[];
@@ -27,49 +27,23 @@ export const protocol = rawProtocol as unknown as {
   encode(project:Project,portable?:boolean):Record<string,unknown>;
   decode(data:unknown):Project; makeDelta(before:Project,after:Project):Delta|null;
   applyDelta(before:Project,delta:Delta):Project; conflicts(a:Delta|null,b:Delta|null):string[];
+  forkHeights(source:Float32Array):Float32Array;
+  markHeightBounds(array:Float32Array,bounds:{x0:number;y0:number;x1:number;y1:number},width:number,height:number):void;
+  limits:{terrainAxis:number;minElevation:number;maxElevation:number;referenceBytes:number;projectBytes:number};
+  validateProject(project:Project,checkAllHeights?:boolean):void;validateObject(object:MapObject):void;
+  validateHeights(heights:Float32Array):void;
 };
 export class ApiError extends Error {
   constructor(public statusCode:number,message:string){super(message);}
 }
 function requireValue(ok:unknown,message:string):asserts ok {if(!ok)throw new ApiError(400,message);}
 const record=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
-const finite=(v:unknown,min:number,max:number)=>typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max;
 const id=(v:unknown)=>Number.isSafeInteger(v)&&Number(v)>0;
-const settingsKeys=new Set(['name','width','height','minElevation','maxElevation','contourStep','gridStep','landMode','mapAppearance']);
-const objectTypes=new Set(['land','region','water','road','building','route','poi','label','freehand']);
-
-function validateObject(o:MapObject){
-  requireValue(record(o)&&id(o.id)&&objectTypes.has(o.type),'对象类型或 ID 无效');
-  const closed=['land','region','building'].includes(o.type)||(o.type==='water'&&o.kind==='lake');
-  const minimum=closed?3:['road','route','water','freehand'].includes(o.type)?2:1;
-  requireValue(Array.isArray(o.points)&&o.points.length>=minimum,'对象控制点不足');
-  for(const p of o.points)requireValue(record(p)&&finite(p.x,-1e7,1e7)&&finite(p.y,-1e7,1e7),'对象坐标无效');
-  if(o.width!==undefined)requireValue(finite(o.width,.0001,1e7),'对象线宽无效');
-  if(o.angle!==undefined)requireValue(finite(o.angle,-1e9,1e9),'对象旋转无效');
-  if(o.opacity!==undefined)requireValue(finite(o.opacity,0,1),'对象透明度无效');
-  if(o.buildingHeight!==undefined)requireValue(finite(o.buildingHeight,0,10000),'建筑高度无效');
-}
-function validateReference(reference:ReferenceImage|null){
-  if(reference===null)return;
-  requireValue(record(reference)&&typeof reference.src==='string'&&/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(reference.src),'参考图格式无效');
-  requireValue(reference.src.length<=28*1024*1024,'参考图超过 20 MB');
-  requireValue(finite(reference.x,-1e7,1e7)&&finite(reference.y,-1e7,1e7)&&finite(reference.width,.0001,1e7)&&finite(reference.height,.0001,1e7)&&finite(reference.opacity,0,1),'参考图参数无效');
-}
+const settingsKeys=new Set(['name','width','height','minElevation','maxElevation','contourStep','gridStep','landMode','mapAppearance','coastTransition','coastConstraint']);
+function checked(operation:()=>void){try{operation();}catch(error){throw new ApiError(400,error instanceof Error?error.message:'工程数据无效');}}
+function validateObject(o:MapObject){checked(()=>protocol.validateObject(o));}
 export function validateProject(p:Project,checkAllHeights=true){
-  requireValue(record(p)&&record(p.settings),'工程格式无效');
-  const s=p.settings;
-  requireValue(typeof s.name==='string'&&finite(s.width,200,10000)&&finite(s.height,200,10000),'地图尺寸无效');
-  requireValue(finite(s.minElevation,-1000,0)&&finite(s.maxElevation,1,3000)&&finite(s.contourStep,5,1e6)&&finite(s.gridStep,10,1e6),'地形设置无效');
-  const cell=Math.max(1,Math.ceil(Math.max(s.width,s.height)/4096));
-  requireValue(p.cellSize===cell&&p.resolutionX===Math.ceil(s.width/cell)&&p.resolutionY===Math.ceil(s.height/cell),'地形分辨率与地图尺寸不匹配');
-  requireValue(p.heights instanceof Float32Array&&p.heights.length===p.resolutionX*p.resolutionY,'地形数据长度不匹配');
-  if(checkAllHeights)for(const value of p.heights)requireValue(finite(value,-1000,3000),'地形包含无效海拔');
-  requireValue(Array.isArray(p.objects)&&p.objects.length<=100000,'对象列表无效');
-  const ids=new Set<number>();for(const o of p.objects){validateObject(o);requireValue(!ids.has(o.id),'对象 ID 重复');ids.add(o.id);}
-  requireValue(id(p.nextId)&&p.objects.every(o=>o.id<p.nextId),'下一个对象 ID 无效');
-  requireValue(typeof p.snap==='boolean'&&typeof p.hasTerrain==='boolean'&&record(p.layers),'工程状态无效');
-  for(const v of Object.values(p.layers))requireValue(typeof v==='boolean','图层状态无效');
-  validateReference(p.reference);
+  checked(()=>protocol.validateProject(p,checkAllHeights));
 }
 export function decodeProject(data:unknown){
   try{const p=protocol.decode(data);validateProject(p);return p;}
@@ -98,7 +72,7 @@ export function validateDelta(value:unknown,project:Project):asserts value is De
       requireValue(!seen.has(`${x}:${y}`),'地形块重复');seen.add(`${x}:${y}`);
       requireValue(typeof tile.data==='string','地形块编码无效');
       let cells:Float32Array;try{cells=protocol.unpack(tile.data,Float32Array);}catch{throw new ApiError(400,'地形块编码无效');}
-      requireValue(cells.length===width*height,'地形块长度无效');for(const h of cells)requireValue(finite(h,-1000,3000),'地形块包含无效海拔');
+      requireValue(cells.length===width*height,'地形块长度无效');checked(()=>protocol.validateHeights(cells));
     }
   }
 }

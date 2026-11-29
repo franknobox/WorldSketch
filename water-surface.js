@@ -4,7 +4,7 @@
   const smooth=t=>{t=clamp(t,0,1);return t*t*(3-2*t);};
   class WaterSurface {
     constructor(){this.key='';this.items=[];this.version=-1;}
-    prepare(state,version,rawAt){
+    prepare(state,version,rawAt,bounds=null){
       const waters=state.objects.filter(o=>o.type==='water');
       const key=JSON.stringify([state.settings.width,state.settings.height,waters.map(o=>[o.id,o.kind,o.width,o.smooth,o.points])]);
       const geometryChanged=key!==this.key;
@@ -12,6 +12,10 @@
       if(!geometryChanged&&this.version===version)return false;
       this.version=version;
       for(const item of this.items){
+        if(!geometryChanged&&bounds){
+          const dx=state.settings.width/(state.resolutionX-1),dy=state.settings.height/(state.resolutionY-1);
+          if(item.x0>bounds.x1*dx||item.y0>bounds.y1*dy||item.x1<bounds.x0*dx||item.y1<bounds.y0*dy)continue;
+        }
         if(item.lake){
           const samples=[];
           for(let i=0;i<item.path.length;i++){
@@ -77,13 +81,20 @@
         used.add(item);b.x0=Math.min(b.x0,x0);b.y0=Math.min(b.y0,y0);b.x1=Math.max(b.x1,x1);b.y1=Math.max(b.y1,y1);grew=true;
       }}return b;
     }
-    field(state){
-      if(!this.items.length)return state.heights;
-      const result=state.heights.slice(),w=state.resolutionX,h=state.resolutionY,dx=state.settings.width/(w-1),dy=state.settings.height/(h-1);
+    field(state,bounds=null){
+      if(!this.items.length){this.cachedField=null;return state.heights;}
+      const w=state.resolutionX,h=state.resolutionY,dx=state.settings.width/(w-1),dy=state.settings.height/(h-1);
+      const partial=bounds&&this.fieldKey===this.key&&this.fieldWidth===w&&this.fieldHeight===h&&this.cachedField;
+      const area=partial?this.expandBounds(bounds,state):{x0:0,y0:0,x1:w-1,y1:h-1};
+      const ax=Math.max(0,area.x0),ay=Math.max(0,area.y0),bx=Math.min(w-1,area.x1),by=Math.min(h-1,area.y1);
+      const result=partial?this.cachedField:state.heights.slice();
+      if(partial)for(let y=ay;y<=by;y++)result.set(state.heights.subarray(y*w+ax,y*w+bx+1),y*w+ax);
       for(const item of this.items){
-        const x0=Math.max(0,Math.floor(item.x0/dx)),x1=Math.min(w-1,Math.ceil(item.x1/dx)),y0=Math.max(0,Math.floor(item.y0/dy)),y1=Math.min(h-1,Math.ceil(item.y1/dy));
+        const x0=Math.max(ax,Math.floor(item.x0/dx)),x1=Math.min(bx,Math.ceil(item.x1/dx)),y0=Math.max(ay,Math.floor(item.y0/dy)),y1=Math.min(by,Math.ceil(item.y1/dy));
         for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){const i=y*w+x;result[i]=this.applyItem(item,x*dx,y*dy,result[i]);}
-      }return result;
+      }
+      this.cachedField=result;this.fieldKey=this.key;this.fieldWidth=w;this.fieldHeight=h;
+      return result;
     }
   }
   globalThis.WaterSurface=WaterSurface;

@@ -75,10 +75,13 @@ export class ProjectStore extends EventEmitter {
       let next:Project;
       if(!this.project){if(!delta.replace)throw new ApiError(404,'尚未建立工程');next=decodeProject(delta.replace);}
       else{validateDelta(delta,this.project);next=delta.replace?decodeProject(delta.replace):protocol.applyDelta(this.project,delta);validateProject(next,!!delta.replace);}
-      const revision=this.revision+1,metadata:Record<string,unknown>={version:3};for(const key of protocol.fields)metadata[key]=structuredClone(next[key as keyof Project]);
+      const revision=this.revision+1,metadata:Record<string,unknown>={version:3};
+      for(const key of protocol.fields){
+        if(key==='reference'&&next.reference){const {src,...details}=next.reference;metadata.reference=structuredClone(details);}
+        else metadata[key]=structuredClone(next[key as keyof Project]);
+      }
       let referenceBlob=this.manifest?.referenceBlob,referenceMime=this.manifest?.referenceMime;
       if(next.reference){
-        const reference=metadata.reference as Record<string,unknown>;delete reference.src;
         if(next.reference.src!==this.project?.reference?.src){const match=/^data:image\/(png|jpeg|webp);base64,(.*)$/.exec(next.reference.src)!;referenceMime=match[1];referenceBlob=await this.blob(Buffer.from(match[2],'base64'));}
       }else{referenceBlob=undefined;referenceMime=undefined;}
       const sameGrid=this.manifest&&this.project&&this.project.resolutionX===next.resolutionX&&this.project.resolutionY===next.resolutionY&&!delta.replace;
