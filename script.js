@@ -95,7 +95,7 @@
   let terrainRasterFullDirty = true;
   let terrainDirtyBounds = null;
   let contourCache = [];
-  let geometryCache = new WeakMap(), geometryCacheRevision = -1, landMaskCache = null;
+  let geometryCache = new WeakMap(), geometryCacheRevision = -1, geometryCacheState = null, landMaskCache = null;
   let contoursDirty = true;
   let terrainRasterFor3D = false;
   let viewMode = "2d", terrainView = null, terrainVersion = 0, surfaceKey = "";
@@ -103,6 +103,14 @@
   let lastSurfaceTime=0,surfaceTimer=null;
   const surfaceCanvas = document.createElement("canvas");
   const surfaceContext = surfaceCanvas.getContext("2d");
+
+  function resetProjectView() {
+    clearTimeout(surfaceTimer);surfaceTimer=null;
+    surfaceKey="";meshVersion=-1;meshLandKey="";meshFullDirty=true;meshDirtyBounds=null;
+    geometryCache=new WeakMap();geometryCacheRevision=-1;geometryCacheState=null;landMaskCache=null;
+    pointer={down:false};hoverWorld=null;
+    terrainView?.resetProject();
+  }
 
   function syncTerrainView() {
     prepareWaterTerrain();
@@ -208,6 +216,7 @@
     next.hasTerrain = Boolean(data.hasTerrain || next.heights.some(v => Math.abs(v) > .1));
     P.validateProject(next,false);next.objects.forEach(o=>o.locked=Boolean(o.locked));
     draftBlocked=false;
+    resetProjectView();
     state = next;
     invalidateTerrain(true);
     selectedId = null;
@@ -474,8 +483,8 @@
 
   function renderMap(target, width, height, full, surface = false) {
     prepareWaterTerrain();
-    if(geometryCacheRevision!==revision||(pointer.changed&&(pointer.dragging||pointer.vertex))){
-      geometryCache=new WeakMap();landMaskCache=null;geometryCacheRevision=revision;
+    if(geometryCacheState!==state||geometryCacheRevision!==revision||(pointer.changed&&(pointer.dragging||pointer.vertex))){
+      geometryCache=new WeakMap();landMaskCache=null;geometryCacheRevision=revision;geometryCacheState=state;
     }
     if(terrainRasterFor3D!==surface){terrainRasterFor3D=surface;terrainRasterDirty=true;terrainRasterFullDirty=true;terrainDirtyBounds=null;}
     const t = surface ? {scale:width/state.settings.width,ox:0,oy:0} : transformFor(width, height, full);
@@ -637,7 +646,7 @@
       if (tier === 3) {
         target.translate(p.x, p.y); target.rotate(Math.PI / 4); target.fillStyle = mapTheme.white; target.fillRect(-radius, -radius, radius * 2, radius * 2); target.strokeStyle = "rgba(37,37,34,.24)"; target.lineWidth = 1 / scale; target.strokeRect(-radius, -radius, radius * 2, radius * 2);
       } else {
-        target.beginPath(); target.arc(p.x, p.y, radius, 0, Math.PI * 2); target.fillStyle = tier === 1 ? "#F8F5ED" : mapTheme.white; target.fill(); target.strokeStyle = "rgba(37,37,34,.14)"; target.lineWidth = 1 / scale; target.stroke();
+        target.beginPath(); target.arc(p.x, p.y, radius, 0, Math.PI * 2); target.fillStyle = tier === 1 ? (object.color || "#F8F5ED") : mapTheme.white; target.fill(); target.strokeStyle = "rgba(37,37,34,.14)"; target.lineWidth = 1 / scale; target.stroke();
       }
       target.restore();
       target.beginPath(); target.arc(p.x, p.y, Math.max(2.2 / scale, radius * .28), 0, Math.PI * 2); target.fillStyle = tier === 1 ? mapTheme.text : object.color; target.fill();
@@ -734,6 +743,7 @@
     document.querySelectorAll(".tool").forEach(b => b.classList.toggle("active", b.dataset.tool === tool));
     $("active-tool-name").textContent = toolInfo[tool][0]; $("tool-help").textContent = toolInfo[tool][1]; $("tool-panel-title").textContent = toolInfo[tool][0];
     $("brush-settings").classList.toggle("hidden", tool !== "elevation");
+    syncBrushModeUI();
     const drawing = ["region","route","poi","label","building","road","water","freehand","land"].includes(tool); $("draw-settings").classList.toggle("hidden", !drawing); $("generic-tool-settings").classList.toggle("hidden", drawing || tool === "elevation");
     if(featureDefaults[tool]){const pref=featureDefaults[tool];ui.drawColor.value=pref.color;$("feature-width").value=formatWidth(pref.width);$("feature-smooth").checked=pref.smooth!==false;$("feature-opacity").value=pref.opacity??1;if(previous!==tool)ui.drawName.value={building:"建筑",road:"道路",water:"水体",freehand:"手绘标记",land:"陆地"}[tool];}
     $("building-settings").classList.toggle("hidden",tool!=="building");$("water-kind-row").classList.toggle("hidden",tool!=="water");
@@ -971,7 +981,11 @@
     $("apply-coast").textContent=state.settings.coastConstraint?"重新应用海岸约束":"应用海岸约束";
   }
   ui.targetElevation.addEventListener("input",()=>$("target-elevation-out").textContent=`${ui.targetElevation.value} m`);
-  ui.brushMode.addEventListener("change",()=>$("target-elevation-row").classList.toggle("hidden",ui.brushMode.value!=="flatten"));
+  function syncBrushModeUI(){
+    $("target-elevation-row").classList.toggle("hidden",ui.brushMode.value!=="flatten");
+    $("target-elevation-out").textContent=`${ui.targetElevation.value} m`;
+  }
+  ui.brushMode.addEventListener("change",syncBrushModeUI);
 
   $("resize-map").addEventListener("click",resizeMap);
   $("snap-grid").addEventListener("change",()=>{state.snap=$("snap-grid").checked;commitHistory();});
@@ -1068,10 +1082,10 @@
     $("elevation-gradient").style.backgroundImage=`linear-gradient(90deg, ${elevationStops.map(([position,color])=>`rgb(${color.join(",")}) ${position*100}%`).join(", ")})`;
     const resolution=$("terrain-resolution");if(resolution)resolution.textContent=`${state.resolutionX} × ${state.resolutionY} px · ${state.cellSize} m/格`;
   }
-  function syncAllUI(){syncSettingsUI();$("land-mode").value=state.settings.landMode||"full";$("map-appearance").checked=state.settings.mapAppearance!==false;document.querySelectorAll("[data-layer]").forEach(input=>input.checked=state.layers?.[input.dataset.layer]!==false);$("snap-grid").checked=Boolean(state.snap);ui.targetElevation.min=state.settings.minElevation;ui.targetElevation.max=state.settings.maxElevation;syncReferenceUI();updateObjectList();updateSelectionUI();updateDraftReadout();scheduleRender()}
+  function syncAllUI(){syncSettingsUI();$("land-mode").value=state.settings.landMode||"full";$("map-appearance").checked=state.settings.mapAppearance!==false;document.querySelectorAll("[data-layer]").forEach(input=>input.checked=state.layers?.[input.dataset.layer]!==false);$("snap-grid").checked=Boolean(state.snap);ui.targetElevation.min=state.settings.minElevation;ui.targetElevation.max=state.settings.maxElevation;syncBrushModeUI();syncReferenceUI();updateObjectList();updateSelectionUI();updateDraftReadout();scheduleRender()}
 
   $("undo-btn").addEventListener("click",undo);$("redo-btn").addEventListener("click",redo);
-  $("new-btn").addEventListener("click",()=>{if(!confirm("新建地图会替换当前内容（可撤销），是否继续？"))return;draftBlocked=false;state=freshState();invalidateTerrain(true);view={zoom:1,panX:0,panY:0};setSelection([]);calibration=null;draft=[];syncAllUI();commitHistory()});
+  $("new-btn").addEventListener("click",()=>{if(!confirm("新建地图会替换当前内容（可撤销），是否继续？"))return;draftBlocked=false;resetProjectView();state=freshState();invalidateTerrain(true);view={zoom:1,panX:0,panY:0};setSelection([]);calibration=null;draft=[];syncAllUI();commitHistory()});
   $("save-btn").addEventListener("click",()=>{try{downloadBlob(new Blob([JSON.stringify(serializable())],{type:"application/json"}),safeFileName(state.settings.name)+".topdown.json");persistDraft();}catch(error){alert(error.message);}});
   $("load-input").addEventListener("change",event=>{const file=event.target.files[0];event.target.value="";if(!file)return;if(file.size>P.limits.projectBytes){alert("工程文件不能超过 128 MB");return;}const reader=new FileReader();reader.onload=()=>{try{if((state.hasTerrain||state.objects.length||state.reference)&&!confirm("打开工程会替换当前内容（可撤销），继续？"))return;restore(JSON.parse(reader.result));commitHistory();}catch(error){alert(error.message)}};reader.onerror=()=>alert("工程文件读取失败，当前地图未被替换");reader.readAsText(file);});
   $("export-btn").addEventListener("click",()=>{if(state.reference?.visible && $("export-reference").checked && !referenceImage){alert("底图正在载入，请稍后导出");return;}const out=document.createElement("canvas"),long=Number($("export-size").value),ratio=state.settings.width/state.settings.height;out.width=Math.round(ratio>=1?long:long*ratio);out.height=Math.round(ratio>=1?long/ratio:long);renderMap(out.getContext("2d"),out.width,out.height,true);out.toBlob(blob=>{if(blob)downloadBlob(blob,safeFileName(state.settings.name)+"_俯视图.png")},"image/png")});

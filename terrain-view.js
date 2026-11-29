@@ -41,6 +41,20 @@
       this.onUpdate = onUpdate;this.updatePending = false;this.drawPending = false;
       this.renderer.domElement.hidden = true;
     }
+    resetProject() {
+      clearTimeout(this.refineTimer);this.refineTimer=null;
+      this.keys.clear();this.interacting=false;this.topologyDirty=false;
+      this.updatePending=false;this.drawPending=false;this.initialized=false;
+      if(this.mesh){this.scene.remove(this.mesh);this.mesh.geometry.dispose();this.mesh=null;}
+      for(const mesh of this.buildingMeshes.values()){
+        this.buildings.remove(mesh);mesh.geometry.dispose();mesh.material.dispose();
+        mesh.children.forEach(child=>child.geometry.dispose());
+      }
+      this.buildingMeshes.clear();this.overlay.children.forEach(line=>line.visible=false);
+      this.vertexBuckets=null;this.normalAt=null;this.heightAt=null;this.terrainState=null;
+      this.width=undefined;this.height=undefined;this.shadowDirty=true;
+      this.renderer.clear();
+    }
     resize() {
       const el = this.renderer.domElement.parentElement;
       const w = Math.max(1,el.clientWidth), h = Math.max(1,el.clientHeight);
