@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   class TerrainView {
-    constructor(wrap, surface, onUpdate) {
+    constructor(wrap, surface, onUpdate, annotations) {
       const T = window.THREE;
       if (!T) throw new Error("Three.js 未能载入");
       this.renderer = new T.WebGLRenderer({antialias:true, preserveDrawingBuffer:true});
@@ -31,6 +31,11 @@
       this.texture.colorSpace = T.SRGBColorSpace;
       this.texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
       this.material = new T.MeshStandardMaterial({map:this.texture, roughness:1, side:T.DoubleSide});
+      this.annotationTexture = new T.CanvasTexture(annotations);
+      this.annotationTexture.colorSpace = T.SRGBColorSpace;
+      this.annotationTexture.anisotropy = this.texture.anisotropy;
+      this.annotationMaterial = new T.MeshBasicMaterial({map:this.annotationTexture,transparent:true,depthTest:false,depthWrite:false,side:T.DoubleSide,toneMapped:false});
+      this.annotationMesh = null;
       this.raycaster = new T.Raycaster();
       this.raycaster.firstHitOnly = true;
       this.ground = new T.Plane(new T.Vector3(0,1,0),0);
@@ -45,6 +50,7 @@
       clearTimeout(this.refineTimer);this.refineTimer=null;
       this.keys.clear();this.interacting=false;this.topologyDirty=false;
       this.updatePending=false;this.drawPending=false;this.initialized=false;
+      if(this.annotationMesh){this.scene.remove(this.annotationMesh);this.annotationMesh=null;}
       if(this.mesh){this.scene.remove(this.mesh);this.mesh.geometry.dispose();this.mesh=null;}
       for(const mesh of this.buildingMeshes.values()){
         this.buildings.remove(mesh);mesh.geometry.dispose();mesh.material.dispose();
@@ -85,6 +91,11 @@
         if(window.MeshBVHLib)this.mesh.raycast=MeshBVHLib.acceleratedRaycast;
         this.mesh.castShadow=this.mesh.receiveShadow=true;this.scene.add(this.mesh);
       }else{this.mesh.geometry.dispose();this.mesh.geometry=geometry;}
+      // Annotations share terrain geometry, but remain readable through building meshes.
+      if(!this.annotationMesh){
+        this.annotationMesh=new THREE.Mesh(geometry,this.annotationMaterial);this.annotationMesh.renderOrder=20;
+        this.scene.add(this.annotationMesh);
+      }else this.annotationMesh.geometry=geometry;
       this.vertexBuckets=result.buckets;this.normalAt=result.normalAt;this.topologyDirty=false;this.shadowDirty=true;
     }
     scheduleRefinement(){
@@ -130,6 +141,7 @@
       for(const item of items){
         const key=JSON.stringify([item.points,item.buildingHeight]);
         let mesh=this.buildingMeshes.get(item.id);
+        if(item.hidden){if(mesh?.visible){mesh.visible=false;this.shadowDirty=true;}continue;}
         const center=item.points.reduce((sum,p)=>({x:sum.x+p.x/item.points.length,y:sum.y+p.y/item.points.length}),{x:0,y:0});
         if(!mesh||mesh.userData.shapeKey!==key){
           if(mesh)remove(mesh);
@@ -142,6 +154,7 @@
           mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry,35),this.buildingEdgeMaterial));
           this.buildings.add(mesh);this.buildingMeshes.set(item.id,mesh);this.shadowDirty=true;
         }
+        if(!mesh.visible){mesh.visible=true;this.shadowDirty=true;}
         const ground=this.heightAt(center.x,center.y);
         if(mesh.position.x!==center.x||mesh.position.y!==ground||mesh.position.z!==center.y){mesh.position.set(center.x,ground,center.y);this.shadowDirty=true;}
         mesh.material.color.set(item.color||0xe4e3dc);
@@ -152,7 +165,7 @@
       this.resize();
       this.mesh.geometry.computeBoundingBox();
       const box=this.mesh.geometry.boundingBox.clone();
-      if(this.buildings.visible&&this.buildings.children.length)box.union(new THREE.Box3().setFromObject(this.buildings));
+      if(this.buildings.visible)for(const mesh of this.buildingMeshes.values())if(mesh.visible)box.union(new THREE.Box3().setFromObject(mesh));
       const center=box.getCenter(new THREE.Vector3());
       const halfHeight=Math.max(this.height/2,this.width/2/this.camera.aspect);
       const distance=(halfHeight+Math.max(0,box.max.y-box.min.y)) / Math.tan(THREE.MathUtils.degToRad(24))*1.18;
@@ -160,11 +173,29 @@
       this.camera.lookAt(center);
       this.draw();
     }
+    focus(items){
+      this.resize();this.camera.updateMatrixWorld();
+      const box=new THREE.Box3();
+      for(const o of items){
+        const center=o.points.reduce((s,p)=>({x:s.x+p.x/o.points.length,y:s.y+p.y/o.points.length}),{x:0,y:0});
+        const ground=this.heightAt(center.x,center.y),height=o.type==="building"?o.buildingHeight||0:0,pad=["road","water","freehand"].includes(o.type)?(o.width||0)/2:0;
+        for(const p of o.points){const y=o.type==="building"?ground:this.heightAt(p.x,p.y);box.expandByPoint(new THREE.Vector3(p.x-pad,y,p.y-pad));box.expandByPoint(new THREE.Vector3(p.x+pad,y+height,p.y+pad));}
+      }
+      if(box.isEmpty())return;
+      const center=box.getCenter(new THREE.Vector3()),forward=this.camera.getWorldDirection(new THREE.Vector3());
+      const right=new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld,0),up=new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld,1),tan=Math.tan(THREE.MathUtils.degToRad(this.camera.fov/2));
+      let distance=0;
+      for(const x of [box.min.x,box.max.x])for(const y of [box.min.y,box.max.y])for(const z of [box.min.z,box.max.z]){
+        const v=new THREE.Vector3(x,y,z).sub(center),depth=v.dot(forward);
+        distance=Math.max(distance,Math.abs(v.dot(right))/(tan*this.camera.aspect)-depth,Math.abs(v.dot(up))/tan-depth);
+      }
+      this.camera.position.copy(center).addScaledVector(forward,-Math.max(8,this.span*.025,distance*1.25));this.draw();
+    }
     setOverlay(points, cursor, radius, selected = []) {
       let used=0;
       const add=(count,pointAt)=>{
         let line=this.overlay.children[used];
-        if(!line){line=new THREE.Line(new THREE.BufferGeometry(),this.overlayMaterial);line.renderOrder=5;line.frustumCulled=false;this.overlay.add(line);}
+        if(!line){line=new THREE.Line(new THREE.BufferGeometry(),this.overlayMaterial);line.renderOrder=30;line.frustumCulled=false;this.overlay.add(line);}
         let positions=line.geometry.getAttribute('position');
         if(!positions||positions.count<count){
           const capacity=Math.max(65,2**Math.ceil(Math.log2(count)));
@@ -190,7 +221,7 @@
       if(!hit){this.raycaster.setFromCamera(new THREE.Vector2(point.x/width*2-1+1e-7,1-point.y/height*2+1e-7),this.camera);hit=this.raycaster.intersectObject(this.mesh)[0];}
       if(includeBuildings&&this.buildings.visible){
         this.buildings.updateMatrixWorld(true);
-        const buildingHits=this.raycaster.intersectObjects([...this.buildingMeshes.values()],false);
+        const buildingHits=this.raycaster.intersectObjects([...this.buildingMeshes.values()].filter(mesh=>mesh.visible),false);
         if(buildingHits.length&&(!hit||buildingHits[0].distance<hit.distance))hit=buildingHits[0];
       }
       return hit?{x:hit.point.x,y:hit.point.z}:null;

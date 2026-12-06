@@ -58,6 +58,7 @@
     if(o.angle!==undefined)requireValue(finite(o.angle,-1e9,1e9),'对象旋转无效');
     if(o.opacity!==undefined)requireValue(finite(o.opacity,0,1),'对象透明度无效');
     if(o.buildingHeight!==undefined)requireValue(finite(o.buildingHeight,0,10000),'建筑高度无效');
+    if(o.hidden!==undefined)requireValue(typeof o.hidden==='boolean','对象可见性无效');
   }
   function validateReference(r){
     if(r===null)return;

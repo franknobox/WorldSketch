@@ -151,3 +151,18 @@ svg{display:block;width:18px;height:18px;fill:none;stroke:currentColor;stroke-wi
 #object-panel .object-list-section>h3{flex:none}
 #object-panel .object-list{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#d2d3cf transparent}
 #object-panel .object-entry{flex:0 0 32px}
+#object-panel .object-entry{grid-template-columns:5px minmax(0,1fr) auto 24px 24px!important;gap:5px;padding:0 5px;user-select:none}
+#object-panel .object-entry.object-child{padding-left:18px}
+.object-entry .object-name{display:flex;min-width:0;align-items:center;gap:3px}
+.object-entry .object-name b{min-width:0}
+.object-entry.object-group b{font-weight:600}
+.object-entry.is-hidden b,.object-entry.is-hidden span{color:var(--text-3)}
+.object-entry.is-hidden i{opacity:.4}
+.object-entry .object-toggle,.object-entry .object-action{display:grid;width:24px;height:24px;padding:3px;place-items:center;border:0;border-radius:4px;background:transparent}
+.object-entry .object-toggle{flex:0 0 20px;width:20px}
+.object-entry .object-toggle[hidden]{display:none}
+.object-entry .object-toggle img,.object-entry .object-action img{display:block;width:14px;height:14px;opacity:.65}
+.object-entry .object-toggle[aria-expanded="true"] img{transform:rotate(90deg)}
+.object-entry .object-toggle:hover,.object-entry .object-action:hover{background:var(--accent-soft)}
+.object-entry .object-action[aria-pressed="true"] img{opacity:1}
+.object-entry:focus-visible,.object-entry button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}

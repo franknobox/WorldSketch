@@ -99,15 +99,18 @@
   let contoursDirty = true;
   let terrainRasterFor3D = false;
   let viewMode = "2d", terrainView = null, terrainVersion = 0, surfaceKey = "";
-  let meshVersion=-1,meshLandKey="",meshDirtyBounds=null,meshFullDirty=true;
+  let meshVersion=-1,meshLandKey="",meshDirtyBounds=null,meshFullDirty=true,annotationKey=-1;
   let lastSurfaceTime=0,surfaceTimer=null;
   const surfaceCanvas = document.createElement("canvas");
   const surfaceContext = surfaceCanvas.getContext("2d");
+  const annotationCanvas = document.createElement("canvas");
+  const annotationContext = annotationCanvas.getContext("2d");
 
   function resetProjectView() {
     clearTimeout(surfaceTimer);surfaceTimer=null;
-    surfaceKey="";meshVersion=-1;meshLandKey="";meshFullDirty=true;meshDirtyBounds=null;
+    surfaceKey="";meshVersion=-1;meshLandKey="";meshFullDirty=true;meshDirtyBounds=null;annotationKey=-1;
     geometryCache=new WeakMap();geometryCacheRevision=-1;geometryCacheState=null;landMaskCache=null;
+    expandedGroups.clear();lastListClick=null;
     pointer={down:false};hoverWorld=null;
     terrainView?.resetProject();
   }
@@ -128,6 +131,7 @@
       clearTimeout(surfaceTimer);surfaceTimer=null;
       const ratio=state.settings.width/state.settings.height;
       const width=Math.round(ratio>=1?2048:2048*ratio),height=Math.round(ratio>=1?2048/ratio:2048);
+      if(surfaceCanvas.width!==width||surfaceCanvas.height!==height)terrainView.texture.dispose();
       if(surfaceCanvas.width!==width)surfaceCanvas.width=width;
       if(surfaceCanvas.height!==height)surfaceCanvas.height=height;
       renderMap(surfaceContext,surfaceCanvas.width,surfaceCanvas.height,true,true);
@@ -136,6 +140,18 @@
       terrainView.texture.needsUpdate=true;
       surfaceKey=key;lastSurfaceTime=now;
     }else if(needsSurface&&!surfaceTimer)surfaceTimer=setTimeout(()=>{surfaceTimer=null;if(viewMode==="3d")scheduleRender();},120-(now-lastSurfaceTime));
+    if(annotationKey!==revision||(pointer.changed&&(pointer.dragging||pointer.vertex))){
+      const width=surfaceCanvas.width,height=surfaceCanvas.height;
+      if(annotationCanvas.width!==width||annotationCanvas.height!==height)terrainView.annotationTexture.dispose();
+      if(annotationCanvas.width!==width)annotationCanvas.width=width;
+      if(annotationCanvas.height!==height)annotationCanvas.height=height;
+      annotationContext.setTransform(1,0,0,1,0,0);annotationContext.clearRect(0,0,width,height);
+      annotationContext.save();
+      const scale=width/state.settings.width;annotationContext.scale(scale,scale);
+      drawAnnotations(annotationContext,scale,true);annotationContext.restore();
+      terrainView.annotationMesh.visible=state.objects.some(o=>["region","route","label","poi"].includes(o.type)&&visibleObject(o));
+      terrainView.annotationTexture.needsUpdate=true;annotationKey=revision;
+    }
     let preview=draft.length?[...draft,...(hoverWorld?[hoverWorld]:[])]:[];
     if(pointer.stroke)preview=pointer.stroke;
     if(pointer.building){preview=buildingFromGesture(pointer.startWorld,pointer.currentWorld||pointer.startWorld,pointer.square).points;preview=[...preview,preview[0]];}
@@ -146,7 +162,7 @@
     if(mode===viewMode)return;
     if(pointer.down)return;
     try {
-      if(mode==="3d" && !terrainView)terrainView=new TerrainView($("canvas-wrap"),surfaceCanvas,syncTerrainView);
+      if(mode==="3d" && !terrainView)terrainView=new TerrainView($("canvas-wrap"),surfaceCanvas,syncTerrainView,annotationCanvas);
       clearTimeout(surfaceTimer);surfaceTimer=null;
       viewMode=mode;
       if(mode==="3d"){syncTerrainView();if(!terrainView.initialized){terrainView.fit();terrainView.initialized=true;}}
@@ -290,10 +306,21 @@
       return true;
     } catch (_) { saveStatus("自动保存失败 · 请下载工程", true);return false; }
   }
-  function visibleObject(o) { return o.type==="land" ? state.settings.landMode==="outline" : layerEnabled({region:"regions",route:"routes",poi:"pois",label:"labels",building:"buildings",road:"roads",water:"water",freehand:"freehand"}[o.type]); }
+  function visibleObject(o) { return !o.hidden&&(o.type==="land" ? state.settings.landMode==="outline" : layerEnabled({region:"regions",route:"routes",poi:"pois",label:"labels",building:"buildings",road:"roads",water:"water",freehand:"freehand"}[o.type])); }
+  function showObjectLayer(type) {
+    const layer={region:"regions",route:"routes",poi:"pois",label:"labels",building:"buildings",road:"roads",water:"water",freehand:"freehand"}[type];
+    if(!layer)return;
+    state.layers[layer]=true;
+    const input=document.querySelector(`[data-layer="${layer}"]`);if(input)input.checked=true;
+  }
   function selection() { return state.objects.filter(o => selectedIds.has(o.id)); }
-  function editableSelection() { return selection().filter(o => !o.locked && visibleObject(o)); }
-  function groupMembers(o) { return state.objects.filter(p => p.id === o.id || (o.groupId && p.groupId === o.groupId)).filter(visibleObject); }
+  function editableSelection() {
+    const items=selection(),groups=new Map(),complete=new Map();
+    for(const o of state.objects)if(o.groupId){if(!groups.has(o.groupId))groups.set(o.groupId,[]);groups.get(o.groupId).push(o);}
+    for(const [id,members]of groups)if(members.every(o=>selectedIds.has(o.id)))complete.set(id,members.every(o=>!o.locked)&&members.some(visibleObject));
+    return items.filter(o=>complete.has(o.groupId)?complete.get(o.groupId):!o.locked&&visibleObject(o));
+  }
+  function groupMembers(o) { return state.objects.filter(p => p.id === o.id || (o.groupId && p.groupId === o.groupId)); }
   function setSelection(ids) { selectedIds = new Set(ids); selectedId = ids[ids.length-1] ?? null; selectedVertex = null; }
   function snapPoint(p) { const n = state.settings.gridStep; return state.snap ? {x:clamp(Math.round(p.x/n)*n,0,state.settings.width),y:clamp(Math.round(p.y/n)*n,0,state.settings.height)} : {...p}; }
   function selectionCenter(items = selection()) { return centroid(items.flatMap(o => o.points)); }
@@ -511,20 +538,22 @@
     if (layerEnabled("grid")) drawGrid(target, t.scale);
     target.restore();
     if(state.settings.landMode==="outline")islands.forEach(o=>drawObject(target,o,t.scale,full));
-    if (layerEnabled("regions")) state.objects.filter(o => o.type === "region").forEach(o => drawObject(target, o, t.scale, full));
     if(layerEnabled("water"))state.objects.filter(o=>o.type==="water").forEach(o=>drawObject(target,o,t.scale,full));
     if(layerEnabled("roads"))drawRoads(target,t.scale,full);
     if(layerEnabled("buildings"))state.objects.filter(o=>o.type==="building"&&(!surface||!(o.buildingHeight>0))).forEach(o=>drawObject(target,o,t.scale,full));
-    if (layerEnabled("routes")) state.objects.filter(o => o.type === "route").forEach(o => drawObject(target, o, t.scale, full));
-    if (layerEnabled("labels")) state.objects.filter(o => o.type === "label").forEach(o => drawObject(target, o, t.scale, full));
     if(layerEnabled("freehand"))state.objects.filter(o=>o.type==="freehand").forEach(o=>drawObject(target,o,t.scale,full));
     drawReference(target, surface ? false : full);
-    if (layerEnabled("pois")) state.objects.filter(o => o.type === "poi").forEach(o => drawObject(target, o, t.scale, full));
+    if(!surface)drawAnnotations(target,t.scale,full);
     if (!full) drawDraftAndCursor(target, t.scale);
     target.restore();
     if(!surface)drawMapFurniture(target, width, height, t, full);
     target.restore();
     $("empty-tip").classList.toggle("hidden", state.hasTerrain || state.objects.length > 0 || Boolean(state.reference));
+  }
+
+  function drawAnnotations(target,scale,clean){
+    for(const [type,layer] of [["region","regions"],["route","routes"],["label","labels"],["poi","pois"]])
+      if(layerEnabled(layer))state.objects.filter(o=>o.type===type).forEach(o=>drawObject(target,o,scale,clean));
   }
 
   function drawTerrain(target) {
@@ -619,6 +648,7 @@
     return geometry;
   }
   function drawObject(target, object, scale, clean) {
+    if(object.hidden)return;
     const selected = selectedIds.has(object.id) && !clean;
     target.save(); target.lineJoin = "round"; target.lineCap = "round";
     if (["building","road","water","freehand","land"].includes(object.type)) {
@@ -631,7 +661,7 @@
         if(object.type!=="freehand"||selected){target.strokeStyle=selected?mapTheme.selection:object.type==="road"?mapTheme.roadEdge:mapTheme.waterEdge;target.lineWidth=width+(selected?4:1.5)/scale;target.stroke(path);}
         target.strokeStyle=object.color||featureDefaults[object.type]?.color||mapTheme.accent;target.lineWidth=width;target.stroke(path);
       }
-      if(selected){target.globalAlpha=1;const p=centroid(object.points);drawText(target,object.name,p.x,p.y-12/scale,11/scale,mapTheme.text,"center",true,true);}
+      if(selected&&selectedIds.size===1){target.globalAlpha=1;const p=centroid(object.points);drawText(target,object.name,p.x,p.y-12/scale,11/scale,mapTheme.text,"center",true,true);}
     } else if (object.type === "region") {
       const {path}=geometryFor(object);target.globalAlpha = selected ? Math.min(1,(object.opacity??.10)+.08) : (object.opacity??.10); target.fillStyle = object.color; target.fill(path); target.globalAlpha = 1; target.strokeStyle = selected ? mapTheme.selection : object.color; target.lineWidth = (selected ? 2.5 : 1.5) / scale; target.setLineDash([9 / scale, 7 / scale]); target.stroke(path); target.setLineDash([]);
       const c = centroid(object.points); drawText(target, object.name, c.x, c.y, 12.5 / scale, mapTheme.text, "center", true, selected);
@@ -659,7 +689,7 @@
     target.restore();
   }
   function drawRoads(target,scale,clean){
-    const roads=state.objects.filter(o=>o.type==="road");target.save();target.lineCap="round";target.lineJoin="round";
+    const roads=state.objects.filter(o=>o.type==="road"&&!o.hidden);target.save();target.lineCap="round";target.lineJoin="round";
     // All borders first, then all road surfaces: crossing paths form a clean junction.
     roads.forEach(o=>{target.strokeStyle=!clean&&selectedIds.has(o.id)?mapTheme.selection:mapTheme.roadEdge;target.lineWidth=(o.width||8)+(!clean&&selectedIds.has(o.id)?4:1.5)/scale;target.stroke(geometryFor(o).path);});
     roads.forEach(o=>{target.strokeStyle=o.color||featureDefaults.road.color;target.lineWidth=o.width||8;target.stroke(geometryFor(o).path);});target.restore();
@@ -750,10 +780,10 @@
     $("feature-width-row").classList.toggle("hidden",!["road","freehand"].includes(tool)&&!(tool==="water"&&$("water-kind").value==="river"));
     $("feature-smooth-row").classList.toggle("hidden",!["road","water"].includes(tool));$("feature-opacity-row").classList.toggle("hidden",tool!=="freehand");
     $("route-style-row").classList.toggle("hidden", tool !== "route"); $("poi-tier-row").classList.toggle("hidden", tool !== "poi");
-    $("draw-help").textContent = featureDefaults[tool]?toolInfo[tool][1]:["region","route"].includes(tool)?"逐点单击绘制，按 Enter 或双击完成；Esc 取消。":"在地图中单击即可放置，之后可用选择工具移动。";
+    $("draw-help").textContent = featureDefaults[tool]?toolInfo[tool][1]:["region","route"].includes(tool)?"逐点单击绘制，按 Enter、右键或双击完成；Esc 取消。":"在地图中单击即可放置，之后可用选择工具移动。";
     if (tool !== "select" && tool !== "pan" && tool !== "erase") activateTab("tool-panel");
     canvas.style.cursor = tool === "pan" ? "grab" : tool === "elevation" ? "crosshair" : tool === "erase" ? "not-allowed" : "default";
-    updateSelectionUI(); updateDraftReadout(); scheduleRender();
+    updateSelectionUI(); updateObjectList(); updateDraftReadout(); scheduleRender();
   }
   function closedDraft(){return ["land","region"].includes(activeTool)||(activeTool==="building"&&$("building-shape").value==="polygon")||(activeTool==="water"&&$("water-kind").value==="lake");}
   function makeFeature(points){
@@ -773,8 +803,7 @@
   }
   function commitFeature(o){
     o.id=state.nextId++;state.objects.push(o);setSelection([o.id]);
-    const layer={building:"buildings",road:"roads",water:"water",freehand:"freehand"}[o.type];
-    if(layer){state.layers[layer]=true;document.querySelector(`[data-layer="${layer}"]`).checked=true;}
+    showObjectLayer(o.type);
     if(o.type==="land"){state.settings.landMode="outline";$("land-mode").value="outline";}
     draft=[];changedObjects();updateDraftReadout();
   }
@@ -803,19 +832,19 @@
   function createPointObject(type, world) {
     const object = { id: state.nextId++, type, name: ui.drawName.value.trim() || (type === "poi" ? "未命名 POI" : "文字标注"), color: ui.drawColor.value, description: ui.drawDescription.value.trim(), points: [{x:world.x,y:world.y}] };
     if (type === "poi") object.tier = Number(ui.poiTier.value);
-    state.objects.push(object); setSelection([object.id]); commitHistory(); updateObjectList(); updateSelectionUI(); scheduleRender();
+    state.objects.push(object); showObjectLayer(type); setSelection([object.id]); commitHistory(); updateObjectList(); updateSelectionUI(); scheduleRender();
   }
   function finishDraft() {
     const minPoints = closedDraft() ? 3 : 2; if (draft.length < minPoints) return;
     if(featureDefaults[activeTool]){const o=makeFeature(draft);if(o.type==="building"){o.points=Shapes.rotate(o.points,o.angle);o.shape="polygon";}commitFeature(o);return;}
     const object = { id: state.nextId++, type: activeTool, name: ui.drawName.value.trim() || (activeTool === "region" ? "未命名区域" : "未命名动线"), color: ui.drawColor.value, description: ui.drawDescription.value.trim(), points: draft.map(p=>({...p})) };
     if (activeTool === "route") object.style = ui.routeStyle.value;
-    state.objects.push(object); setSelection([object.id]); draft=[]; commitHistory(); updateObjectList(); updateSelectionUI(); updateDraftReadout(); scheduleRender();
+    state.objects.push(object); showObjectLayer(object.type); setSelection([object.id]); draft=[]; commitHistory(); updateObjectList(); updateSelectionUI(); updateDraftReadout(); scheduleRender();
   }
 
   function hitTest(world) {
     const scale = transformFor().scale, tolerance = 13 / scale;
-    const ordered=Shapes.TYPES.flatMap(type=>state.objects.filter(o=>o.type===type));
+    const ordered=["land","water","road","building","freehand","region","route","label","poi"].flatMap(type=>state.objects.filter(o=>o.type===type));
     for (let i=ordered.length-1;i>=0;i--) {
       const o=ordered[i]; if(o.locked || !visibleObject(o))continue;
       if(["building","water","road","freehand","land"].includes(o.type)){
@@ -860,7 +889,7 @@
       const hit=hitTest(world);selectedVertex=null;
       if(hit){const members=groupMembers(hit).map(o=>o.id);if(event.shiftKey){const add=!selectedIds.has(hit.id);members.forEach(id=>add?selectedIds.add(id):selectedIds.delete(id));selectedId=[...selectedIds].at(-1)??null;}else if(!selectedIds.has(hit.id))setSelection(members);pointer.dragging=selectedIds.has(hit.id);activateTab("object-panel");}
       else {const r=state.reference;if(r?.visible && !r.locked && !event.shiftKey && world.x>=r.x && world.x<=r.x+r.width && world.y>=r.y && world.y<=r.y+r.height)pointer.reference=true;else{pointer.marquee=true;pointer.previous=event.shiftKey?[...selectedIds]:[];if(!event.shiftKey)setSelection([]);}}
-      updateSelectionUI();updateObjectList();scheduleRender();return;
+      updateSelectionUI();updateObjectList();if(hit&&selectedIds.has(hit.id))revealObjectInList(hit.id);scheduleRender();return;
     }
     if (!insideWorld(world)) return;
     if (activeTool === "elevation") { pointer.painting=true; state.heights=MapProjectProtocol.forkHeights(state.heights); applyBrush(world); }
@@ -895,7 +924,7 @@
       if(pointer.building)commitFeature(buildingFromGesture(pointer.startWorld,pointer.currentWorld||pointer.startWorld,pointer.square));
       if(pointer.stroke){let points=Shapes.simplify(pointer.stroke,1.5/transformFor().scale);if(points.length===1)points.push({...points[0]});commitFeature(makeFeature(points));}
     }
-    if(pointer.marquee && hoverWorld && distance(pointer.startWorld,hoverWorld)>3/transformFor().scale){const a=pointer.startWorld,b=hoverWorld,ids=new Set(pointer.previous);state.objects.filter(o=>!o.locked&&visibleObject(o)&&o.points.every(p=>p.x>=Math.min(a.x,b.x)&&p.x<=Math.max(a.x,b.x)&&p.y>=Math.min(a.y,b.y)&&p.y<=Math.max(a.y,b.y))).forEach(o=>groupMembers(o).filter(o=>!o.locked).forEach(p=>ids.add(p.id)));setSelection([...ids]);activateTab("object-panel");}
+    if(pointer.marquee && hoverWorld && distance(pointer.startWorld,hoverWorld)>3/transformFor().scale){const a=pointer.startWorld,b=hoverWorld,ids=new Set(pointer.previous);state.objects.filter(o=>!o.locked&&visibleObject(o)&&o.points.every(p=>p.x>=Math.min(a.x,b.x)&&p.x<=Math.max(a.x,b.x)&&p.y>=Math.min(a.y,b.y)&&p.y<=Math.max(a.y,b.y))).forEach(o=>groupMembers(o).forEach(p=>ids.add(p.id)));setSelection([...ids]);activateTab("object-panel");revealObjectInList(selectedId);}
     if(pointer.changed)commitHistory();pointer={down:false};updateSelectionUI();updateObjectList();canvas.style.cursor=activeTool==="pan"?"grab":activeTool==="elevation"?"crosshair":"default";try{canvas.releasePointerCapture(event.pointerId)}catch(_){}scheduleRender();
   }
   canvas.addEventListener("pointerup",endPointer);canvas.addEventListener("pointercancel",endPointer);
@@ -960,6 +989,15 @@
   $("zoom-out").addEventListener("click",()=>{if(viewMode==="3d"){terrainView.dolly(-.08);return;}view.zoom=clamp(view.zoom/1.2,.45,5);scheduleRender()});
   $("fit-btn").addEventListener("click",resetView);
   function resetView(){view={zoom:1,panX:0,panY:0};if(viewMode==="3d"){syncTerrainView();terrainView.fit();}scheduleRender()}
+  function focusObjects(items){
+    if(!items.length)return;
+    if(viewMode==="3d"){syncTerrainView();terrainView.focus(items);return;}
+    const xs=[],ys=[];
+    for(const o of items){const pad=["road","water","freehand"].includes(o.type)?(o.width||0)/2:0;for(const p of Shapes.path(o)){xs.push(p.x-pad,p.x+pad);ys.push(p.y-pad,p.y+pad);}}
+    const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys),base=transformFor().scale/view.zoom;
+    view.zoom=clamp(Math.min(canvas.width*.7/Math.max(12,x1-x0),canvas.height*.7/Math.max(12,y1-y0))/base,.45,5);
+    view.panX=(state.settings.width/2-(x0+x1)/2)*base*view.zoom;view.panY=(state.settings.height/2-(y0+y1)/2)*base*view.zoom;scheduleRender();
+  }
 
   ui.brushRadius.addEventListener("input",()=>{$("brush-radius-out").textContent=`${ui.brushRadius.value} m`;scheduleRender()});
   ui.brushStrength.addEventListener("input",()=>$("brush-strength-out").textContent=`${ui.brushStrength.value} m`);
@@ -1045,32 +1083,77 @@
     const c=selectedVertex?o.points[selectedVertex.index]:selectionCenter(editableSelection().length?editableSelection():items);
     if(c){$("position-x").value=Math.round(c.x*100)/100;$("position-y").value=Math.round(c.y*100)/100;$("selected-position").textContent=`X ${Math.round(c.x)} / Y ${Math.round(c.y)} / Z ${Math.round(elevationAt(c.x,c.y))}`;}
   }
-  const objectRows=new Map();
+  const objectRows=new Map(),expandedGroups=new Set();
+  let lastListClick=null;
+  function repeatListClick(event){return lastListClick&&performance.now()-lastListClick.time<700&&Math.hypot(event.clientX-lastListClick.x,event.clientY-lastListClick.y)<6;}
+  $("object-panel").addEventListener("dblclick",event=>{
+    if(!repeatListClick(event))return;
+    event.preventDefault();event.stopPropagation();
+    const entry=lastListClick.entry;lastListClick=null;selectListEntry(entry);focusObjects(entry.items);entry.row.focus({preventScroll:true});
+  },true);
+  $("object-list").addEventListener("wheel",()=>{lastListClick=null;},{passive:true});
+  function revealObjectInList(id){
+    requestAnimationFrame(()=>{
+      const o=state.objects.find(o=>o.id===id);if(!o)return;
+      const group=objectRows.get(`group:${o.groupId}`),entry=group&&!expandedGroups.has(o.groupId)?group:objectRows.get(`object:${o.id}`);
+      if(!entry?.row.isConnected)return;
+      const list=$("object-list"),box=list.getBoundingClientRect(),row=entry.row.getBoundingClientRect();
+      if(row.top<box.top)list.scrollTop-=box.top-row.top;else if(row.bottom>box.bottom)list.scrollTop+=row.bottom-box.bottom;
+    });
+  }
+  function listGroupName(items){
+    const primary=items.find(o=>/墙体$/.test(o.name||""))||items.find(o=>/甲板$/.test(o.name||""))||items[0];
+    return (primary.name||"未命名组合").replace(/(?:墙体|甲板|树冠|桌台|外圈)$/," ").replace(/踏步[一二]$/,"踏步").trim();
+  }
+  function selectListEntry(entry,add=false){
+    const oldTop=entry.row.getBoundingClientRect().top;
+    setTool("select");const ids=entry.items.map(o=>o.id);setSelection(add?[...new Set([...selectedIds,...ids])]:ids);
+    activateTab("object-panel");updateSelectionUI();updateObjectList();
+    $("object-list").scrollTop+=entry.row.getBoundingClientRect().top-oldTop;scheduleRender();
+  }
+  function makeListEntry(key){
+    const row=document.createElement("div"),toggle=document.createElement("button"),swatch=document.createElement("i"),label=document.createElement("div"),name=document.createElement("b"),type=document.createElement("span"),visibility=document.createElement("button"),lock=document.createElement("button");
+    const icon=button=>{button.type="button";const img=document.createElement("img");img.alt="";img.width=14;img.height=14;button.appendChild(img);return img;};
+    toggle.className="object-toggle";visibility.className="object-visibility object-action";lock.className="object-lock object-action";
+    const toggleIcon=icon(toggle),visibilityIcon=icon(visibility),lockIcon=icon(lock);toggleIcon.src="vendor/lucide/chevron-right.svg";
+    label.className="object-name";label.append(name,toggle);row.append(swatch,label,type,visibility,lock);row.tabIndex=0;row.setAttribute("role","treeitem");
+    const entry={row,toggle,swatch,name,type,visibility,lock,visibilityIcon,lockIcon,items:[],groupId:null,child:false,key:null};
+    toggle.addEventListener("click",e=>{e.stopPropagation();if(e.detail>1&&repeatListClick(e))return;if(expandedGroups.has(entry.groupId))expandedGroups.delete(entry.groupId);else expandedGroups.add(entry.groupId);updateObjectList();});
+    visibility.addEventListener("click",e=>{e.stopPropagation();if(e.detail>1&&repeatListClick(e))return;const hidden=!entry.items.every(o=>o.hidden);entry.items.forEach(o=>o.hidden=hidden);if(hidden){const ids=new Set(entry.items.map(o=>o.id)),groups=new Set(entry.items.map(o=>o.groupId).filter(Boolean));setSelection(selection().filter(o=>!ids.has(o.id)&&!groups.has(o.groupId)).map(o=>o.id));}changedObjects();});
+    lock.addEventListener("click",e=>{e.stopPropagation();if(e.detail>1&&repeatListClick(e))return;const locked=entry.items.some(o=>!o.locked);entry.items.forEach(o=>o.locked=locked);selectedVertex=null;changedObjects();});
+    row.addEventListener("click",e=>{if(e.detail>1)return;lastListClick={entry,x:e.clientX,y:e.clientY,time:performance.now()};selectListEntry(entry,e.shiftKey);});
+    row.addEventListener("dblclick",e=>{if(e.target.closest("button"))return;focusObjects(entry.items);});
+    row.addEventListener("contextmenu",e=>{if(e.target.closest("button"))return;e.preventDefault();e.stopPropagation();if(!entry.items.every(o=>selectedIds.has(o.id)))selectListEntry(entry);showObjectMenu(e);});
+    row.addEventListener("keydown",e=>{if(e.target!==row)return;if(e.key==="Enter"||e.key===" "){e.preventDefault();e.stopPropagation();selectListEntry(entry,e.shiftKey);}else if(entry.groupId&&(e.key==="ArrowRight"||e.key==="ArrowLeft")){e.preventDefault();e.stopPropagation();if(e.key==="ArrowRight")expandedGroups.add(entry.groupId);else expandedGroups.delete(entry.groupId);updateObjectList();}});
+    objectRows.set(key,entry);return entry;
+  }
   function updateObjectList(){
-    const list=$("object-list"),ids=new Set(state.objects.map(o=>o.id)),count=`${state.objects.length} 个对象`;
+    const list=$("object-list"),groups=new Map(),display=[],keys=new Set(),seen=new Set(),count=`${state.objects.length} 个对象`;
     if($("object-count").textContent!==count)$("object-count").textContent=count;
-    for(const [id,entry] of objectRows)if(!ids.has(id)){entry.row.remove();objectRows.delete(id);}
-    state.objects.forEach((o,index)=>{
-      let entry=objectRows.get(o.id);
-      if(!entry){
-        const id=o.id;
-        const row=document.createElement("div"),swatch=document.createElement("i"),name=document.createElement("b"),type=document.createElement("span"),lock=document.createElement("button"),icon=document.createElement("img");
-        lock.className="object-lock";lock.type="button";icon.alt="";icon.width=14;icon.height=14;lock.appendChild(icon);row.append(swatch,name,type,lock);
-        lock.addEventListener("click",e=>{e.stopPropagation();const current=state.objects.find(p=>p.id===id);if(current){current.locked=!current.locked;changedObjects();}});
-        row.addEventListener("contextmenu",e=>{const current=state.objects.find(p=>p.id===id);if(!current)return;if(!selectedIds.has(id)){setSelection(current.groupId?state.objects.filter(p=>p.groupId===current.groupId).map(p=>p.id):[id]);updateObjectList();scheduleRender();}e.stopPropagation();showObjectMenu(e);});
-        row.addEventListener("click",e=>{const current=state.objects.find(p=>p.id===id);if(!current)return;setTool("select");const ids=current.groupId?state.objects.filter(p=>p.groupId===current.groupId).map(p=>p.id):[current.id];setSelection(e.shiftKey?[...new Set([...selectedIds,...ids])]:ids);activateTab("object-panel");updateSelectionUI();updateObjectList();scheduleRender();});
-        entry={row,swatch,name,type,lock,icon,key:null};objectRows.set(o.id,entry);
-      }
-      const hidden=!visibleObject(o),selected=selectedIds.has(o.id),key=JSON.stringify([o.name,o.color,o.type,Boolean(o.locked),Boolean(o.groupId),hidden,selected]);
+    list.setAttribute("role","tree");list.setAttribute("aria-label","对象列表");
+    for(const o of state.objects){keys.add(`object:${o.id}`);if(o.groupId){if(!groups.has(o.groupId))groups.set(o.groupId,[]);groups.get(o.groupId).push(o);}}
+    for(const [id,members]of groups)if(members.length>1)keys.add(`group:${id}`);
+    // List hierarchy is derived from group IDs; state.objects remains in its original draw order.
+    for(const o of state.objects){const members=groups.get(o.groupId);if(members?.length>1){if(seen.has(o.groupId))continue;seen.add(o.groupId);display.push({key:`group:${o.groupId}`,items:members,groupId:o.groupId,child:false});if(expandedGroups.has(o.groupId))for(const member of members)display.push({key:`object:${member.id}`,items:[member],groupId:null,child:true});}else display.push({key:`object:${o.id}`,items:[o],groupId:null,child:false});}
+    for(const [key,entry]of objectRows)if(!keys.has(key)){entry.row.remove();objectRows.delete(key);}
+    for(const id of expandedGroups)if((groups.get(id)?.length||0)<2)expandedGroups.delete(id);
+    display.forEach((item,index)=>{
+      const entry=objectRows.get(item.key)||makeListEntry(item.key),o=item.items[0],title=item.groupId?listGroupName(item.items):o.name||"未命名";
+      Object.assign(entry,{items:item.items,groupId:item.groupId,child:item.child});
+      const hidden=item.items.every(o=>o.hidden),dim=item.items.every(o=>!visibleObject(o)),locked=item.items.every(o=>o.locked),selected=item.items.some(o=>selectedIds.has(o.id)),expanded=Boolean(item.groupId&&expandedGroups.has(item.groupId));
+      const key=JSON.stringify([title,o.color,o.type,item.items.length,item.groupId,item.child,hidden,dim,locked,selected,expanded,item.items.some(o=>o.hidden),item.items.some(o=>o.locked)]);
       if(entry.key!==key){
-        entry.key=key;entry.row.className=`object-entry${selected?" selected":""}${o.locked?" locked":""}`;
-        entry.swatch.style.setProperty("--c",o.color||mapTheme.accent);entry.name.textContent=o.name||"未命名";
-        entry.type.textContent=hidden?"已隐藏":o.groupId?"组合":objectTypeNames[o.type]||"对象";
-        entry.lock.title=o.locked?"解锁对象":"锁定对象";entry.lock.setAttribute("aria-label",`${entry.lock.title}：${o.name||"未命名"}`);entry.lock.setAttribute("aria-pressed",String(o.locked));
-        entry.icon.src=o.locked?"vendor/lucide/lock.svg":"vendor/lucide/lock-open.svg";
+        entry.key=key;entry.row.className=`object-entry${selected?" selected":""}${locked?" locked":""}${dim?" is-hidden":""}${item.groupId?" object-group":""}${item.child?" object-child":""}`;
+        entry.row.dataset.objectId=String(o.id);entry.row.dataset.groupId=item.groupId||"";entry.row.setAttribute("aria-level",item.child?"2":"1");entry.row.setAttribute("aria-selected",String(selected));entry.row.title=title;
+        if(item.groupId)entry.row.setAttribute("aria-expanded",String(expanded));else entry.row.removeAttribute("aria-expanded");
+        entry.toggle.hidden=!item.groupId;entry.toggle.disabled=!item.groupId;entry.toggle.setAttribute("aria-expanded",String(expanded));entry.toggle.title=`${expanded?"收起":"展开"}组合：${title}`;entry.toggle.setAttribute("aria-label",entry.toggle.title);
+        entry.swatch.style.setProperty("--c",o.color||mapTheme.accent);entry.name.textContent=title;entry.type.textContent=item.groupId?String(item.items.length):objectTypeNames[o.type]||"对象";
+        entry.visibility.title=`${hidden?"显示":"隐藏"}${item.groupId?"组合":"对象"}：${title}`;entry.visibility.setAttribute("aria-label",entry.visibility.title);entry.visibility.setAttribute("aria-pressed",String(hidden));entry.visibilityIcon.src=`vendor/lucide/${hidden?"eye-off":"eye"}.svg`;
+        entry.lock.title=`${locked?"解锁":"锁定"}${item.groupId?"组合":"对象"}：${title}`;entry.lock.setAttribute("aria-label",entry.lock.title);entry.lock.setAttribute("aria-pressed",String(locked));entry.lockIcon.src=`vendor/lucide/${locked?"lock":"lock-open"}.svg`;
       }
       if(list.children[index]!==entry.row)list.insertBefore(entry.row,list.children[index]||null);
     });
+    while(list.children.length>display.length)list.lastElementChild.remove();
   }
   function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]))}function escapeAttr(s){return String(s).replace(/["<>]/g,"")}
 
